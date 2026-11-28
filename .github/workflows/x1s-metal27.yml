@@ -72,6 +72,15 @@ jobs:
           git -C "$THEOS/sdks-git" sparse-checkout set iPhoneOS16.5.sdk
           ln -s ../sdks-git/iPhoneOS16.5.sdk "$THEOS/sdks/iPhoneOS16.5.sdk"
 
+      # Mesa's unpacked, patched tree and its ninja build (25 min from nothing). mk-mesa.sh rebuilds both
+      # itself when the patches change, so a restored copy is only ever reused when it still matches.
+      - name: Restore the Mesa build
+        uses: actions/cache@v4
+        with:
+          path: hakios/xnu-deps/build/mesa
+          key: mesa27-arm64e-${{ hashFiles('port/patches/**') }}-${{ github.run_id }}
+          restore-keys: |
+            mesa27-arm64e-${{ hashFiles('port/patches/**') }}-
       - name: The kernel's compiler wrapper (xnu-deps stage 1)
         run: |
           set -o pipefail
@@ -106,7 +115,10 @@ jobs:
           test -d "$MESA/src/hakios-drm"       # our DRM shim is present
           rm -rf "$MESA/src/compiler/redwoodair"
           cp -r ../port/metal-e1/air "$MESA/src/compiler/redwoodair"
-          patch -s --no-backup-if-mismatch -d "$MESA" -p1 < ../port/metal-e1/meson.patch
+          # a restored tree has it already
+          if ! patch -R -s -f --dry-run -d "$MESA" -p1 < ../port/metal-e1/meson.patch >/dev/null 2>&1; then
+            patch -s --no-backup-if-mismatch -d "$MESA" -p1 < ../port/metal-e1/meson.patch
+          fi
           ninja -C "$BUILD" src/gallium/drivers/panfrost/libredwoodair.dylib 2>&1 | tail -n 20
           mkdir -p metal-e1-build
           llvm-strip -x -o metal-e1-build/libredwoodair.dylib \
