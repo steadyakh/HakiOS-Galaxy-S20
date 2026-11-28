@@ -594,9 +594,8 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (nir_intrinsic_infos[intr->intrinsic].has_dest && intr->def.bit_size == 16 &&
-          (intr->intrinsic == nir_intrinsic_load_input || intr->intrinsic == nir_intrinsic_load_interpolated_input ||
-           intr->intrinsic == nir_intrinsic_load_deref)) {
+      /* inputs, derefs, image reads and the like: memory loads were made 32-bit before this pass */
+      if (nir_intrinsic_infos[intr->intrinsic].has_dest && intr->def.bit_size == 16) {
          intr->def.bit_size = 32;
          return true;
       }
