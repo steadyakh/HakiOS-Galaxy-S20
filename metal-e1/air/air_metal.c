@@ -896,11 +896,28 @@ promote_16bit_to_32bit(nir_shader *nir, struct pipe_screen *screen)
  * compositor ubershader (93 KB of AIR, 25 constants) reached softpipe with 114,844 SSA values and took 16-23 s to
  * compile (t106). Fold, drop dead branches and dead code until nothing changes.
  */
+static unsigned
+x1s_count_instrs(nir_shader *nir, unsigned *blocks)
+{
+   unsigned n = 0, nb = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nb++;
+         nir_foreach_instr(instr, block)
+            n++;
+      }
+   }
+   if (blocks)
+      *blocks = nb;
+   return n;
+}
+
 static void
 x1s_optimize(nir_shader *nir)
 {
    bool progress;
-   unsigned rounds = 0;
+   unsigned rounds = 0, b0, b1;
+   unsigned before = x1s_count_instrs(nir, &b0);
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_copy_prop);
@@ -913,6 +930,10 @@ x1s_optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_dead_write_vars);
    } while (progress && ++rounds < 12);
+   unsigned after = x1s_count_instrs(nir, &b1);
+   if (before > 5000)
+      fprintf(stderr, "RWA SIZE %s: %u instrs %u blocks -> %u instrs %u blocks after %u rounds, scratch %u B\n",
+              _mesa_shader_stage_to_string(nir->info.stage), before, b0, after, b1, rounds, nir->scratch_size);
 }
 
 static void
@@ -6824,7 +6845,7 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
       ubo_read_extents(clone, ubo_extent);
 
    /* counted now: the driver owns (and frees) the shader once it has it */
-   unsigned x1s_ssa = nir_shader_get_entrypoint(clone) ? nir_shader_get_entrypoint(clone)->ssa_alloc : 0;
+   unsigned x1s_ssa = x1s_count_instrs(clone, NULL);
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
@@ -6833,7 +6854,7 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
    {
       uint64_t x1s_t2 = x1s_ms_now();
       if (x1s_t2 - x1s_t0 >= 200)
-         fprintf(stderr, "RWA TIME %s stage: finalize %llu ms, driver compile %llu ms, %u NIR instrs\n",
+         fprintf(stderr, "RWA TIME %s stage: finalize %llu ms, driver compile %llu ms, %u NIR instrs handed over\n",
                  nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
                  (unsigned long long)(x1s_t1 - x1s_t0), (unsigned long long)(x1s_t2 - x1s_t1),
                  x1s_ssa);
