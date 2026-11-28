@@ -6798,6 +6798,8 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
    if (ubo_extent)
       ubo_read_extents(clone, ubo_extent);
 
+   /* counted now: the driver owns (and frees) the shader once it has it */
+   unsigned x1s_ssa = nir_shader_get_entrypoint(clone) ? nir_shader_get_entrypoint(clone)->ssa_alloc : 0;
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
@@ -6809,7 +6811,7 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
          fprintf(stderr, "RWA TIME %s stage: finalize %llu ms, driver compile %llu ms, %u NIR instrs\n",
                  nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
                  (unsigned long long)(x1s_t1 - x1s_t0), (unsigned long long)(x1s_t2 - x1s_t1),
-                 nir_shader_get_entrypoint(clone) ? nir_shader_get_entrypoint(clone)->ssa_alloc : 0);
+                 x1s_ssa);
    }
    if (!cso)
       say(why, why_size, "%s would not compile the %s stage",
