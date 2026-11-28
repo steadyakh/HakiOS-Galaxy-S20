@@ -755,6 +755,13 @@ promote_16bit_to_32bit(nir_shader *nir, struct pipe_screen *screen)
                nir_var_mem_global | nir_var_mem_constant,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_opts);
+   /* private memory (load_scratch/store_scratch, a shader's local arrays): nir_to_tgsi has no scratch, but it
+    * does have temporaries, so the scratch becomes a function_temp array again (t98: "Unknown intrinsic:
+    * load_scratch" aborted backboardd) */
+   if (nir->scratch_size > 0) {
+      NIR_PASS(_, nir, nir_lower_scratch_to_var);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
    /* pack/unpack opcodes softpipe lacks (unpack_32_4x8 ...): shifts and masks, whose narrow results are widened */
    NIR_PASS(_, nir, nir_lower_pack);
    struct set *halves = _mesa_pointer_set_create(NULL);
