@@ -551,6 +551,38 @@ widen_16bit_varyings(nir_shader *nir)
  * without PIPE_SHADER_CAP_FP16. Floats keep their value (a half fits in a float); integers are masked or
  * sign-extended where a conversion narrowed them. Memory loads of 16-bit values are not touched.
  */
+/* bit fields with shifts only (softpipe has no ubfe/ibfe/bitfield_insert). bits may be 0..32. */
+static nir_def *
+x1s_ubfe(nir_builder *b, nir_def *x, nir_def *off, nir_def *bits)
+{
+   nir_def *sh = nir_ushr(b, x, off);
+   nir_def *mask = nir_bcsel(b, nir_uge_imm(b, bits, 32), nir_imm_int(b, -1),
+                             nir_isub_imm(b, 0, nir_ineg(b, nir_ishl(b, nir_imm_int(b, 1), bits))));
+   /* (1 << bits) - 1, written as 0 - (-(1 << bits)) - 1 would be clumsier: */
+   mask = nir_bcsel(b, nir_uge_imm(b, bits, 32), nir_imm_int(b, -1),
+                    nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), bits), -1));
+   return nir_bcsel(b, nir_ieq_imm(b, bits, 0), nir_imm_int(b, 0), nir_iand(b, sh, mask));
+}
+
+static nir_def *
+x1s_ibfe(nir_builder *b, nir_def *x, nir_def *off, nir_def *bits)
+{
+   /* left so the field's top bit is bit 31, then arithmetic right */
+   nir_def *left = nir_isub(b, nir_isub_imm(b, 32, off), bits);
+   nir_def *r = nir_ishr(b, nir_ishl(b, x, left), nir_isub_imm(b, 32, bits));
+   return nir_bcsel(b, nir_ieq_imm(b, bits, 0), nir_imm_int(b, 0),
+                    nir_bcsel(b, nir_uge_imm(b, bits, 32), x, r));
+}
+
+static nir_def *
+x1s_bfi(nir_builder *b, nir_def *base, nir_def *ins, nir_def *off, nir_def *bits)
+{
+   nir_def *mask = nir_bcsel(b, nir_uge_imm(b, bits, 32), nir_imm_int(b, -1),
+                             nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), bits), -1));
+   nir_def *m = nir_ishl(b, mask, off);
+   return nir_ior(b, nir_iand(b, base, nir_inot(b, m)), nir_iand(b, nir_ishl(b, ins, off), m));
+}
+
 static bool
 promote16_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -636,25 +668,25 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
       rep = nir_iand_imm(b, s0->bit_size == 32 ? s0 : nir_u2u32(b, s0), 0xff);
       break;
    case nir_op_i2i8:
-      rep = nir_ibfe(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 8));
+      rep = x1s_ibfe(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 8));
       break;
    case nir_op_f2u8:
       rep = nir_iand_imm(b, nir_f2u32(b, s0), 0xff);
       break;
    case nir_op_f2i8:
-      rep = nir_ibfe(b, nir_f2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 8));
+      rep = x1s_ibfe(b, nir_f2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 8));
       break;
    case nir_op_f2u16:
       rep = nir_iand_imm(b, nir_f2u32(b, s0), 0xffff);
       break;
    case nir_op_f2i16:
-      rep = nir_ibfe(b, nir_f2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 16));
+      rep = x1s_ibfe(b, nir_f2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 16));
       break;
    case nir_op_u2u16:
       rep = nir_iand_imm(b, s0->bit_size == 32 ? s0 : nir_u2u32(b, s0), 0xffff);
       break;
    case nir_op_i2i16:
-      rep = nir_ibfe(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 16));
+      rep = x1s_ibfe(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 16));
       break;
    /* from half: already 32 */
    case nir_op_f2f32:
@@ -682,8 +714,8 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
       float scale = sn ? (float)((1u << (bits - 1)) - 1) : (float)((1u << bits) - 1);
       nir_def *x = nir_channel(b, s0, 0), *c[4];
       for (unsigned k = 0; k < n; k++) {
-         nir_def *f = sn ? nir_i2f32(b, nir_ibfe(b, x, nir_imm_int(b, k * bits), nir_imm_int(b, bits)))
-                         : nir_u2f32(b, nir_ubfe(b, x, nir_imm_int(b, k * bits), nir_imm_int(b, bits)));
+         nir_def *f = sn ? nir_i2f32(b, x1s_ibfe(b, x, nir_imm_int(b, k * bits), nir_imm_int(b, bits)))
+                         : nir_u2f32(b, x1s_ubfe(b, x, nir_imm_int(b, k * bits), nir_imm_int(b, bits)));
          f = nir_fmul_imm(b, f, 1.0 / scale);
          c[k] = sn ? nir_fmax(b, f, nir_imm_float(b, -1.0f)) : f;
       }
@@ -709,6 +741,16 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
       rep = acc;
       break;
    }
+   case nir_op_ubfe:
+      rep = x1s_ubfe(b, s0, nir_ssa_for_alu_src(b, alu, 1), nir_ssa_for_alu_src(b, alu, 2));
+      break;
+   case nir_op_ibfe:
+      rep = x1s_ibfe(b, s0, nir_ssa_for_alu_src(b, alu, 1), nir_ssa_for_alu_src(b, alu, 2));
+      break;
+   case nir_op_bitfield_insert:
+      rep = x1s_bfi(b, s0, nir_ssa_for_alu_src(b, alu, 1), nir_ssa_for_alu_src(b, alu, 2),
+                    nir_ssa_for_alu_src(b, alu, 3));
+      break;
    case nir_op_unpack_32_2x16_split_x:
       rep = nir_iand_imm(b, s0, 0xffff);
       break;
