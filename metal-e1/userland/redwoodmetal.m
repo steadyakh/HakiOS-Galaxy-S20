@@ -2880,6 +2880,23 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 			length:(NSUInteger)length;
 @end
 
+/*
+ * iOS 27: Metal's loader (+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]) asks the
+ * device for -targetDeviceArchitecture and asserts on nil; from the object it reads driverVersion,
+ * versionCombined, cpuType and subType to choose a GPU slice of a fat metallib. This device has no
+ * Apple GPU: zeros, so no machine-code slice matches and what is used is the AIR this driver compiles.
+ */
+@interface RedwoodTargetArchitecture : NSObject
+@end
+
+@implementation RedwoodTargetArchitecture
+- (uint64_t)driverVersion   { return 0; }
+- (uint32_t)versionCombined { return 0; }
+- (uint32_t)cpuType         { return 0; }
+- (uint32_t)subType         { return 0; }
+- (NSString *)name          { return @"redwood-softpipe"; }
+@end
+
 @implementation RedwoodMetalDevice
 
 + (void)load
@@ -4411,6 +4428,18 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
  * The pipelines CoreAnimation needs get compiled the ordinary way, through
  * -newRenderPipelineStateWithDescriptor: and AIR.
  */
+- (id)targetDeviceArchitecture
+{
+	static RedwoodTargetArchitecture *arch;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		arch = [[RedwoodTargetArchitecture alloc] init];
+	});
+	RW_ONCE('I', "DEV", "Metal asked for targetDeviceArchitecture (iOS 27's loader): zeros, no GPU slice\n");
+	return arch;
+}
+
 - (const struct MTLTargetDeviceArch *)targetDeviceInfo
 {
 	/* The whole point of this method is that a NULL here is fatal, so it must not depend on
