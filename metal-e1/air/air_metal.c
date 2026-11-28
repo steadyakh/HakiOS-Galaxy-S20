@@ -891,9 +891,34 @@ promote_16bit_to_32bit(nir_shader *nir, struct pipe_screen *screen)
    NIR_PASS(_, nir, nir_opt_dce);
 }
 
+/*
+ * x1s: the function constants are values by now, but nothing removed the code they switch off: CoreAnimation's
+ * compositor ubershader (93 KB of AIR, 25 constants) reached softpipe with 114,844 SSA values and took 16-23 s to
+ * compile (t106). Fold, drop dead branches and dead code until nothing changes.
+ */
+static void
+x1s_optimize(nir_shader *nir)
+{
+   bool progress;
+   unsigned rounds = 0;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+   } while (progress && ++rounds < 12);
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
+   x1s_optimize(nir);
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
     * be served from (the long version is beside air.position in air_to_nir.c and in
