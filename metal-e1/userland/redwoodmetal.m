@@ -4207,8 +4207,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		struct rwa_texture *own = mesa.texture_create(_mesa, &shape, why2, sizeof(why2));
 
 		if (own == NULL) {
-			RW_AGAIN('E', "SURF", "CPU mode: no texture for an IOSurface: %s
-", why2);
+			RW_AGAIN('E', "SURF", "CPU mode: no texture for an IOSurface: %s\n", why2);
 			return nil;
 		}
 		RedwoodMetalTexture *copy = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
@@ -4901,8 +4900,7 @@ static NSHashTable *rw_writeback_set;   /* weak: the textures that copy back to 
 	}
 	if (lock == NULL || unlock == NULL || base_of == NULL || row_of == NULL ||
 	    lock(_iosurface, 0, NULL) != 0) {
-		RW_AGAIN('E', "SURF", "CPU mode: a drawn surface could not be locked for writing
-");
+		RW_AGAIN('E', "SURF", "CPU mode: a drawn surface could not be locked for writing\n");
 		return;
 	}
 	void *base = base_of(_iosurface);
@@ -4912,8 +4910,7 @@ static NSHashTable *rw_writeback_set;   /* weak: the textures that copy back to 
 
 	if (base != NULL && mesa.texture_read(_texture, 0, 0, origin, size, base, row, why,
 	    sizeof(why)) != 0) {
-		RW_AGAIN('E', "SURF", "CPU mode: a drawn texture could not be read back: %s
-", why);
+		RW_AGAIN('E', "SURF", "CPU mode: a drawn texture could not be read back: %s\n", why);
 	}
 	unlock(_iosurface, 0, NULL);
 	/* our own write moved the seed: the next refresh must not copy it back in */
