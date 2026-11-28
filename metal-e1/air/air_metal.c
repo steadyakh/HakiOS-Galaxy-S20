@@ -716,11 +716,33 @@ promote16_collect_consts(nir_builder *b, nir_instr *instr, void *data)
    return false;
 }
 
+/* memory is read and written 32 bits at a time on such a screen: a 16-bit load becomes a 32-bit one and a
+ * shift, whose 16-bit result the promotion below then widens like any other value */
+static nir_mem_access_size_align
+promote16_mem_cb(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t align_mul,
+                 uint32_t align_offset, bool offset_is_const, enum gl_access_qualifier access,
+                 const void *cb_data)
+{
+   (void)intrin; (void)align_mul; (void)align_offset; (void)offset_is_const; (void)access; (void)cb_data;
+   if (bit_size >= 32)
+      return (nir_mem_access_size_align){ .num_components = MIN2(bytes / (bit_size / 8), 4),
+                                          .bit_size = bit_size, .align = bit_size / 8,
+                                          .shift = nir_mem_access_shift_method_scalar };
+   return (nir_mem_access_size_align){ .num_components = MIN2(DIV_ROUND_UP(bytes, 4), 4), .bit_size = 32,
+                                       .align = 4, .shift = nir_mem_access_shift_method_scalar };
+}
+
 static void
 promote_16bit_to_32bit(nir_shader *nir, struct pipe_screen *screen)
 {
    if (screen->get_shader_param(screen, PIPE_SHADER_FRAGMENT, PIPE_SHADER_CAP_FP16))
       return;
+   const nir_lower_mem_access_bit_sizes_options mem_opts = {
+      .callback = promote16_mem_cb,
+      .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const | nir_var_mem_shared |
+               nir_var_mem_global | nir_var_mem_constant,
+   };
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_opts);
    struct set *halves = _mesa_pointer_set_create(NULL);
    nir_shader_instructions_pass(nir, promote16_collect_consts, nir_metadata_all, halves);
    NIR_PASS(_, nir, nir_shader_instructions_pass, promote16_instr, nir_metadata_control_flow, NULL);
