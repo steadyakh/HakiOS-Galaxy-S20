@@ -558,26 +558,26 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
    switch (instr->type) {
    case nir_instr_type_load_const: {
       nir_load_const_instr *lc = nir_instr_as_load_const(instr);
-      if (lc->def.bit_size != 16)
+      if (!(lc->def.bit_size == 8 || lc->def.bit_size == 16))
          return false;
       /* the value's type is not known here: a half and an int16 have the same bits. Both readings are
        * made available by keeping the int16 sign-extended unless an instruction reads it as a float, which
        * is decided per use below (promote16_fix_float_consts). Ints first: */
       for (unsigned i = 0; i < lc->def.num_components; i++)
-         lc->value[i].i32 = lc->value[i].i16;
+         lc->value[i].i32 = lc->def.bit_size == 8 ? lc->value[i].i8 : lc->value[i].i16;
       lc->def.bit_size = 32;
       return true;
    }
    case nir_instr_type_undef: {
       nir_undef_instr *u = nir_instr_as_undef(instr);
-      if (u->def.bit_size != 16)
+      if (!(u->def.bit_size == 8 || u->def.bit_size == 16))
          return false;
       u->def.bit_size = 32;
       return true;
    }
    case nir_instr_type_phi: {
       nir_phi_instr *phi = nir_instr_as_phi(instr);
-      if (phi->def.bit_size != 16)
+      if (!(phi->def.bit_size == 8 || phi->def.bit_size == 16))
          return false;
       phi->def.bit_size = 32;
       return true;
@@ -585,7 +585,7 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
    case nir_instr_type_tex: {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
       bool changed = false;
-      if (tex->def.bit_size == 16) {
+      if (tex->def.bit_size == 8 || tex->def.bit_size == 16) {
          tex->def.bit_size = 32;
          tex->dest_type = nir_alu_type_get_base_type(tex->dest_type) | 32;
          changed = true;
@@ -595,7 +595,7 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       /* inputs, derefs, image reads and the like: memory loads were made 32-bit before this pass */
-      if (nir_intrinsic_infos[intr->intrinsic].has_dest && intr->def.bit_size == 16) {
+      if (nir_intrinsic_infos[intr->intrinsic].has_dest && (intr->def.bit_size == 8 || intr->def.bit_size == 16)) {
          intr->def.bit_size = 32;
          return true;
       }
@@ -629,7 +629,20 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
       rep = nir_b2f32(b, s0);
       break;
    case nir_op_b2i16:
+   case nir_op_b2i8:
       rep = nir_b2i32(b, s0);
+      break;
+   case nir_op_u2u8:
+      rep = nir_iand_imm(b, s0->bit_size == 32 ? s0 : nir_u2u32(b, s0), 0xff);
+      break;
+   case nir_op_i2i8:
+      rep = nir_ibfe(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 8));
+      break;
+   case nir_op_f2u8:
+      rep = nir_iand_imm(b, nir_f2u32(b, s0), 0xff);
+      break;
+   case nir_op_f2i8:
+      rep = nir_ibfe(b, nir_f2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 8));
       break;
    case nir_op_f2u16:
       rep = nir_iand_imm(b, nir_f2u32(b, s0), 0xffff);
@@ -674,7 +687,7 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    /* everything else: its 16-bit sources are 32-bit by now (dominance order), so its result is too */
    bool changed = false;
-   if (alu->def.bit_size == 16) {
+   if (alu->def.bit_size == 8 || alu->def.bit_size == 16) {
       alu->def.bit_size = 32;
       changed = true;
    }
@@ -742,6 +755,8 @@ promote_16bit_to_32bit(nir_shader *nir, struct pipe_screen *screen)
                nir_var_mem_global | nir_var_mem_constant,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_opts);
+   /* pack/unpack opcodes softpipe lacks (unpack_32_4x8 ...): shifts and masks, whose narrow results are widened */
+   NIR_PASS(_, nir, nir_lower_pack);
    struct set *halves = _mesa_pointer_set_create(NULL);
    nir_shader_instructions_pass(nir, promote16_collect_consts, nir_metadata_all, halves);
    NIR_PASS(_, nir, nir_shader_instructions_pass, promote16_instr, nir_metadata_control_flow, NULL);
