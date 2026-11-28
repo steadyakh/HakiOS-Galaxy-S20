@@ -544,6 +544,191 @@ widen_16bit_varyings(nir_shader *nir)
    return true;
 }
 
+/*
+ * x1s (iOS 27, softpipe): every 16-bit value of a shader made 32-bit. iOS 27's CoreAnimation shaders compute in
+ * half precision (u2f16, f2f16, half constants, half texture results) and softpipe's nir_to_tgsi has no 16-bit
+ * at all ("Unknown NIR opcode: u2f16", an abort). The Mali has real 16-bit, so this runs only for a screen
+ * without PIPE_SHADER_CAP_FP16. Floats keep their value (a half fits in a float); integers are masked or
+ * sign-extended where a conversion narrowed them. Memory loads of 16-bit values are not touched.
+ */
+static bool
+promote16_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)data;
+   switch (instr->type) {
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      if (lc->def.bit_size != 16)
+         return false;
+      /* the value's type is not known here: a half and an int16 have the same bits. Both readings are
+       * made available by keeping the int16 sign-extended unless an instruction reads it as a float, which
+       * is decided per use below (promote16_fix_float_consts). Ints first: */
+      for (unsigned i = 0; i < lc->def.num_components; i++)
+         lc->value[i].i32 = lc->value[i].i16;
+      lc->def.bit_size = 32;
+      return true;
+   }
+   case nir_instr_type_undef: {
+      nir_undef_instr *u = nir_instr_as_undef(instr);
+      if (u->def.bit_size != 16)
+         return false;
+      u->def.bit_size = 32;
+      return true;
+   }
+   case nir_instr_type_phi: {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      if (phi->def.bit_size != 16)
+         return false;
+      phi->def.bit_size = 32;
+      return true;
+   }
+   case nir_instr_type_tex: {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      bool changed = false;
+      if (tex->def.bit_size == 16) {
+         tex->def.bit_size = 32;
+         tex->dest_type = nir_alu_type_get_base_type(tex->dest_type) | 32;
+         changed = true;
+      }
+      return changed;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_infos[intr->intrinsic].has_dest && intr->def.bit_size == 16 &&
+          (intr->intrinsic == nir_intrinsic_load_input || intr->intrinsic == nir_intrinsic_load_interpolated_input ||
+           intr->intrinsic == nir_intrinsic_load_deref)) {
+         intr->def.bit_size = 32;
+         return true;
+      }
+      return false;
+   }
+   case nir_instr_type_alu:
+      break;
+   default:
+      return false;
+   }
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   b->cursor = nir_before_instr(instr);
+   nir_def *s0 = alu->def.num_components && nir_op_infos[alu->op].num_inputs ? nir_ssa_for_alu_src(b, alu, 0) : NULL;
+   nir_def *rep = NULL;
+
+   switch (alu->op) {
+   /* to half: the float stays a float */
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtz:
+   case nir_op_f2f16_rtne:
+      rep = s0->bit_size == 32 ? nir_mov(b, s0) : nir_f2f32(b, s0);
+      break;
+   case nir_op_u2f16:
+      rep = nir_u2f32(b, s0->bit_size == 32 ? s0 : nir_u2u32(b, s0));
+      break;
+   case nir_op_i2f16:
+      rep = nir_i2f32(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0));
+      break;
+   case nir_op_b2f16:
+      rep = nir_b2f32(b, s0);
+      break;
+   case nir_op_b2i16:
+      rep = nir_b2i32(b, s0);
+      break;
+   case nir_op_f2u16:
+      rep = nir_iand_imm(b, nir_f2u32(b, s0), 0xffff);
+      break;
+   case nir_op_f2i16:
+      rep = nir_ibfe(b, nir_f2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 16));
+      break;
+   case nir_op_u2u16:
+      rep = nir_iand_imm(b, s0->bit_size == 32 ? s0 : nir_u2u32(b, s0), 0xffff);
+      break;
+   case nir_op_i2i16:
+      rep = nir_ibfe(b, s0->bit_size == 32 ? s0 : nir_i2i32(b, s0), nir_imm_int(b, 0), nir_imm_int(b, 16));
+      break;
+   /* from half: already 32 */
+   case nir_op_f2f32:
+      if (s0->bit_size == 32)
+         rep = nir_mov(b, s0);
+      break;
+   case nir_op_u2u32:
+   case nir_op_i2i32:
+      if (s0->bit_size == 32)
+         rep = nir_mov(b, s0);
+      break;
+   case nir_op_pack_32_2x16_split: {
+      nir_def *s1 = nir_ssa_for_alu_src(b, alu, 1);
+      rep = nir_ior(b, nir_iand_imm(b, s0, 0xffff), nir_ishl_imm(b, s1, 16));
+      break;
+   }
+   case nir_op_unpack_32_2x16_split_x:
+      rep = nir_iand_imm(b, s0, 0xffff);
+      break;
+   case nir_op_unpack_32_2x16_split_y:
+      rep = nir_ushr_imm(b, s0, 16);
+      break;
+   default:
+      break;
+   }
+   if (rep != NULL) {
+      nir_def_rewrite_uses(&alu->def, rep);
+      nir_instr_remove(instr);
+      return true;
+   }
+   /* everything else: its 16-bit sources are 32-bit by now (dominance order), so its result is too */
+   bool changed = false;
+   if (alu->def.bit_size == 16) {
+      alu->def.bit_size = 32;
+      changed = true;
+   }
+   return changed;
+}
+
+/* A 16-bit constant read as a float: its bits were sign-extended as an int16 above; re-read them as a half. */
+static bool
+promote16_fix_float_consts(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)b;
+   struct set *halves = data;
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   bool changed = false;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      if (nir_alu_type_get_base_type(nir_op_infos[alu->op].input_types[i]) != nir_type_float)
+         continue;
+      nir_instr *p = alu->src[i].src.ssa->parent_instr;
+      if (p->type != nir_instr_type_load_const || !_mesa_set_search(halves, p))
+         continue;
+      nir_load_const_instr *lc = nir_instr_as_load_const(p);
+      for (unsigned c = 0; c < lc->def.num_components; c++)
+         lc->value[c].f32 = _mesa_half_to_float((uint16_t)lc->value[c].u32);
+      _mesa_set_remove_key(halves, p);
+      changed = true;
+   }
+   return changed;
+}
+
+static bool
+promote16_collect_consts(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)b;
+   if (instr->type == nir_instr_type_load_const && nir_instr_as_load_const(instr)->def.bit_size == 16)
+      _mesa_set_add((struct set *)data, instr);
+   return false;
+}
+
+static void
+promote_16bit_to_32bit(nir_shader *nir, struct pipe_screen *screen)
+{
+   if (screen->get_shader_param(screen, PIPE_SHADER_FRAGMENT, PIPE_SHADER_CAP_FP16))
+      return;
+   struct set *halves = _mesa_pointer_set_create(NULL);
+   nir_shader_instructions_pass(nir, promote16_collect_consts, nir_metadata_all, halves);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, promote16_instr, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, promote16_fix_float_consts, nir_metadata_control_flow, halves);
+   _mesa_set_destroy(halves, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -613,6 +798,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       NIR_PASS(_, nir, nir_lower_viewport_transform);
    }
    NIR_PASS(_, nir, widen_16bit_varyings);
+   promote_16bit_to_32bit(nir, screen);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
 }
