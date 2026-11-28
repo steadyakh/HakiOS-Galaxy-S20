@@ -3721,8 +3721,20 @@ plan_globals(struct air_ctx *c)
 
          uint64_t word = 0;
          if (g->init && !air_const_uint(g->init, &word)) {
-            air_error(c, "interface: an inline sampler whose state is not a constant");
-            return;
+            /* iOS 27's metallibs wrap the state word: a struct (or array) whose first member is the
+             * 64-bit word, the rest (a lod bias, a border colour) not read here; zeroinitializer is 0 */
+            const struct air_constant *ic = air_value_as_constant(g->init);
+            bool got = false;
+            if (ic && ic->ckind == AIR_CONST_AGGREGATE && ic->num_elems > 0)
+               got = air_const_uint(ic->elems[0], &word);
+            else if (ic && ic->ckind == AIR_CONST_DATA && ic->num_elems > 0 && ic->data)
+               got = (word = ic->data[0], true);
+            else if (ic && ic->ckind == AIR_CONST_NULL)
+               got = (word = 0, true);
+            if (!got) {
+               air_error(c, "interface: an inline sampler whose state is not a constant");
+               return;
+            }
          }
          struct air_shader_info *info = c->info;
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
