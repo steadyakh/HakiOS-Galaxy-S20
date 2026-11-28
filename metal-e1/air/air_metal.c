@@ -671,6 +671,44 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
       rep = nir_ior(b, nir_iand_imm(b, s0, 0xffff), nir_ishl_imm(b, s1, 16));
       break;
    }
+   /* normalised packing (colour bytes): shifts, conversions and one multiply; softpipe has none of them */
+   case nir_op_unpack_unorm_4x8:
+   case nir_op_unpack_snorm_4x8:
+   case nir_op_unpack_unorm_2x16:
+   case nir_op_unpack_snorm_2x16: {
+      bool sn = alu->op == nir_op_unpack_snorm_4x8 || alu->op == nir_op_unpack_snorm_2x16;
+      unsigned bits = (alu->op == nir_op_unpack_unorm_4x8 || alu->op == nir_op_unpack_snorm_4x8) ? 8 : 16;
+      unsigned n = 32 / bits;
+      float scale = sn ? (float)((1u << (bits - 1)) - 1) : (float)((1u << bits) - 1);
+      nir_def *x = nir_channel(b, s0, 0), *c[4];
+      for (unsigned k = 0; k < n; k++) {
+         nir_def *f = sn ? nir_i2f32(b, nir_ibfe(b, x, nir_imm_int(b, k * bits), nir_imm_int(b, bits)))
+                         : nir_u2f32(b, nir_ubfe(b, x, nir_imm_int(b, k * bits), nir_imm_int(b, bits)));
+         f = nir_fmul_imm(b, f, 1.0 / scale);
+         c[k] = sn ? nir_fmax(b, f, nir_imm_float(b, -1.0f)) : f;
+      }
+      rep = nir_vec(b, c, n);
+      break;
+   }
+   case nir_op_pack_unorm_4x8:
+   case nir_op_pack_snorm_4x8:
+   case nir_op_pack_unorm_2x16:
+   case nir_op_pack_snorm_2x16: {
+      bool sn = alu->op == nir_op_pack_snorm_4x8 || alu->op == nir_op_pack_snorm_2x16;
+      unsigned bits = (alu->op == nir_op_pack_unorm_4x8 || alu->op == nir_op_pack_snorm_4x8) ? 8 : 16;
+      unsigned n = 32 / bits;
+      float scale = sn ? (float)((1u << (bits - 1)) - 1) : (float)((1u << bits) - 1);
+      nir_def *acc = nir_imm_int(b, 0);
+      for (unsigned k = 0; k < n; k++) {
+         nir_def *v = nir_channel(b, s0, k);
+         v = sn ? nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f)) : nir_fsat(b, v);
+         v = nir_fround_even(b, nir_fmul_imm(b, v, scale));
+         nir_def *q = sn ? nir_iand_imm(b, nir_f2i32(b, v), (1u << bits) - 1) : nir_f2u32(b, v);
+         acc = nir_ior(b, acc, nir_ishl_imm(b, q, k * bits));
+      }
+      rep = acc;
+      break;
+   }
    case nir_op_unpack_32_2x16_split_x:
       rep = nir_iand_imm(b, s0, 0xffff);
       break;
