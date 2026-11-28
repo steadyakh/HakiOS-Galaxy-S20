@@ -713,10 +713,19 @@ rw_log_repeat(char sev, const char *cat, unsigned long times, const char *fmt, .
 static pthread_mutex_t rw_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* RWM_SYNC=1: -commit waits for the GPU itself, as it did until 25 October */
+/* No GPU service at device creation (iOS 27 before its GPU driver): Mesa draws with softpipe,
+ * every IOSurface is served as a copy, and what a pass drew into one is copied back to it when
+ * the command buffer finishes (-redwoodWriteBack). Commits then wait for the drawing. */
+static BOOL rw_cpu_mode;
+
 static BOOL
 rw_sync_commits(void)
 {
 	static int sync = -1;
+
+	if (rw_cpu_mode) {
+		return YES;
+	}
 
 	if (sync < 0) {
 		const char *e = getenv("RWM_SYNC");
@@ -2784,6 +2793,8 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	BOOL _copied;              /* a COPY of _iosurface, refreshed when its seed moves */
 	uint32_t _copySeed;
 	BOOL _copiedOnce;
+	BOOL _writeBack;           /* CPU mode: what passes draw here goes back to _iosurface */
+	BOOL _dirty;               /* a pass drew here since the last write-back */
 	RedwoodMetalTexture *_parent;   /* a view: the texture whose memory it shows (retained) */
 	NSUInteger _parentLevel, _parentSlice;
 	uint64_t _countedAt;            /* made by -newTextureWithDescriptor: and counted (rw_perf) */
@@ -2791,6 +2802,10 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	NSUInteger _bufferOffset, _bufferBytesPerRow;
 }
 @property (readonly) struct rwa_texture *mesaTexture;
+/* CPU mode: copy what is drawn here back into the IOSurface after each command buffer */
+- (void)redwoodEnableWriteBack;
+- (void)redwoodMarkDirty;
+- (void)redwoodWriteBack;
 /* counted in rw_perf's allocations, made at `t` (its free is counted with its lifetime) */
 - (void)redwoodCountedAt:(uint64_t)t;
 /* laid over `buffer`'s memory from `offset`, `bytesPerRow` a row (rwa_texture_from_buffer) */
@@ -2890,6 +2905,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	const char *service = "HakiosGPU";
 	io_service_t gpu = IOServiceGetMatchingService(0, IOServiceMatching(service));
 	gpu_is_mali = gpu != IO_OBJECT_NULL;
+	rw_cpu_mode = !gpu_is_mali;
 	_gpu = IO_OBJECT_NULL;
 	if (gpu == IO_OBJECT_NULL) {
 		m2m_log('E', "DEV", "no HakiosGPU service (the gpu was not started)\n");
@@ -4186,6 +4202,23 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	if (rw_cpu_mode && mesa.texture_create != NULL && mesa.texture_write != NULL) {
+		char why2[256];
+		struct rwa_texture *own = mesa.texture_create(_mesa, &shape, why2, sizeof(why2));
+
+		if (own == NULL) {
+			RW_AGAIN('E', "SURF", "CPU mode: no texture for an IOSurface: %s
+", why2);
+			return nil;
+		}
+		RedwoodMetalTexture *copy = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
+										texture:own
+										  shape:&shape];
+		[copy redwoodSetIOSurface:s plane:p];
+		[copy redwoodCopySurface];
+		[copy redwoodEnableWriteBack];
+		return copy;
+	}
 	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
 					  &took, why, sizeof(why));
 	/* a surface the GPU cannot import in place, only because of its row length: a texture of
@@ -4686,6 +4719,9 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 
 @end
 
+static pthread_mutex_t rw_writeback_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSHashTable *rw_writeback_set;   /* weak: the textures that copy back to a surface */
+
 @implementation RedwoodMetalTexture
 
 /* (its MTLTexture and MTLTextureImplementation conformance is declared with the others: rw_declare_protocols) */
@@ -4822,6 +4858,69 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	rw_perf.copy_bytes += (uint64_t)row * _shape.height;
 	rw_perf.copy_ns += rw_now_ns() - t_copy;
 	pthread_mutex_unlock(&rw_stats_lock);
+}
+
+- (void)redwoodEnableWriteBack
+{
+	_writeBack = YES;
+	pthread_mutex_lock(&rw_writeback_lock);
+	if (rw_writeback_set == nil) {
+		rw_writeback_set = [[NSHashTable weakObjectsHashTable] retain];
+	}
+	[rw_writeback_set addObject:self];
+	pthread_mutex_unlock(&rw_writeback_lock);
+}
+
+- (void)redwoodMarkDirty
+{
+	if (_writeBack) {
+		_dirty = YES;
+	}
+}
+
+- (void)redwoodWriteBack
+{
+	static uint32_t (*get_seed)(void *);
+	static int (*lock)(void *, uint32_t, uint32_t *), (*unlock)(void *, uint32_t, uint32_t *);
+	static void *(*base_of)(void *);
+	static size_t (*row_of)(void *);
+	static int looked;
+	char why[256];
+
+	if (!_dirty || _iosurface == NULL || _texture == NULL || mesa.texture_read == NULL) {
+		return;
+	}
+	_dirty = NO;
+	if (!looked) {
+		*(void **)&get_seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+		*(void **)&lock = dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+		*(void **)&unlock = dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+		*(void **)&base_of = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+		*(void **)&row_of = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+		looked = 1;
+	}
+	if (lock == NULL || unlock == NULL || base_of == NULL || row_of == NULL ||
+	    lock(_iosurface, 0, NULL) != 0) {
+		RW_AGAIN('E', "SURF", "CPU mode: a drawn surface could not be locked for writing
+");
+		return;
+	}
+	void *base = base_of(_iosurface);
+	size_t row = row_of(_iosurface);
+	const unsigned origin[3] = { 0, 0, 0 };
+	const unsigned size[3] = { _shape.width, _shape.height, 1 };
+
+	if (base != NULL && mesa.texture_read(_texture, 0, 0, origin, size, base, row, why,
+	    sizeof(why)) != 0) {
+		RW_AGAIN('E', "SURF", "CPU mode: a drawn texture could not be read back: %s
+", why);
+	}
+	unlock(_iosurface, 0, NULL);
+	/* our own write moved the seed: the next refresh must not copy it back in */
+	if (get_seed != NULL) {
+		_copySeed = get_seed(_iosurface);
+		_copiedOnce = YES;
+	}
 }
 
 - (void)redwoodSetIOSurface:(void *)surface plane:(NSUInteger)plane
@@ -5880,6 +5979,21 @@ rw_mps_facts(id commandBuffer, id device)
 	    [commandBuffer userDictionary] != nil ? "present" : "nil");
 }
 
+/* after a finished command buffer in CPU mode: every surface a pass drew into, back to its pages */
+static void
+rw_write_back_dirty(void)
+{
+	NSArray *all;
+
+	pthread_mutex_lock(&rw_writeback_lock);
+	all = rw_writeback_set != nil ? [[rw_writeback_set allObjects] retain] : nil;
+	pthread_mutex_unlock(&rw_writeback_lock);
+	for (RedwoodMetalTexture *t in all) {
+		[t redwoodWriteBack];
+	}
+	[all release];
+}
+
 @implementation RedwoodMetalCommandBuffer {
 	BOOL _tracing;          /* (rwm_trace) this commit is being written out */
 	RedwoodMetalCommandQueue *_queue;
@@ -6435,6 +6549,9 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		rw_commit_report(draws, t_end - t_start, t_end - t_wait, top, topn, ntop);
 	}
 	if (_status != RW_CB_ERROR) {
+		if (rw_cpu_mode) {
+			rw_write_back_dirty();
+		}
 		_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 		[self redwoodMaybeSnap];
 	}
@@ -7300,6 +7417,9 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 
 		if (texture == nil) {
 			continue;
+		}
+		if ([texture isKindOfClass:[RedwoodMetalTexture class]]) {
+			[(RedwoodMetalTexture *)texture redwoodMarkDirty];
 		}
 		_color[i] = texture;
 		_colorCount = i + 1;
