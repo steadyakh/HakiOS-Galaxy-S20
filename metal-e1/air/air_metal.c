@@ -6376,6 +6376,12 @@ struct rwa_render {
     * compute state there is no threadgroup size to recompile for
     */
    void *vs_cso, *fs_cso;
+   /* x1s, CPU mode: the fragment stage's driver compile (16-26 s on softpipe for CoreAnimation's ubershader,
+    * which it makes for every pixel format at start) waits for the first draw that uses the pipeline */
+   nir_shader *lazy_fs;
+   unsigned lazy_color_format[8];
+   unsigned lazy_color_count;
+   bool lazy_no_depth;
    void *blend, *dsa, *rast, *velem;
    struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
 
@@ -7884,10 +7890,18 @@ rwa_render_create(struct rwa_device *device,
     */
    if (!render->generated_vertex)
       link_varyings_by_name(fs, &render->finfo, &render->vinfo);
-   render->fs_cso = make_stage_cso(device, fs, shape->color_format, shape->color_count,
-                                   !shape->depth_format, render->fs_ubo_extent, why, why_size);
-   if (!render->fs_cso)
-      goto fail;
+   if (device->software && !debug_get_bool_option("RWA_EAGER", false)) {
+      render->lazy_fs = fs;      /* under render->mem_ctx: it lives as long as the pipeline */
+      render->lazy_color_count = MIN2(shape->color_count, 8);
+      for (unsigned k = 0; k < render->lazy_color_count; k++)
+         render->lazy_color_format[k] = shape->color_format[k];
+      render->lazy_no_depth = !shape->depth_format;
+   } else {
+      render->fs_cso = make_stage_cso(device, fs, shape->color_format, shape->color_count,
+                                      !shape->depth_format, render->fs_ubo_extent, why, why_size);
+      if (!render->fs_cso)
+         goto fail;
+   }
    render->vs_cso = make_stage_cso(device, vs, NULL, 0, false, render->vs_ubo_extent, why, why_size);
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
@@ -8178,6 +8192,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    if (!draw) {
       say(why, why_size, "a draw with no description");
       return -1;
+   }
+   if (!render->fs_cso && render->lazy_fs) {
+      uint64_t t0 = x1s_ms_now();
+      render->fs_cso = make_stage_cso(device, render->lazy_fs, render->lazy_color_format,
+                                      render->lazy_color_count, render->lazy_no_depth,
+                                      render->fs_ubo_extent, why, why_size);
+      fprintf(stderr, "RWA LAZY %s compiled at its first draw in %llu ms%s\n", fname,
+              (unsigned long long)(x1s_ms_now() - t0), render->fs_cso ? "" : " -- FAILED");
+      if (!render->fs_cso)
+         return -1;
    }
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
