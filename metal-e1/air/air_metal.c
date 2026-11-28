@@ -552,6 +552,15 @@ widen_16bit_varyings(nir_shader *nir)
  * without PIPE_SHADER_CAP_FP16. Floats keep their value (a half fits in a float); integers are masked or
  * sign-extended where a conversion narrowed them. Memory loads of 16-bit values are not touched.
  */
+#include <time.h>
+static uint64_t
+x1s_ms_now(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
 /* bit fields with shifts only (softpipe has no ubfe/ibfe/bitfield_insert). bits may be 0..32. */
 static nir_def *
 x1s_ubfe(nir_builder *b, nir_def *x, nir_def *off, nir_def *bits)
@@ -6772,7 +6781,9 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
       retype_integer_outputs(clone, color_format, color_count);
    if (clone->info.stage == MESA_SHADER_FRAGMENT && no_depth)
       drop_depth_outputs(clone);
+   uint64_t x1s_t0 = x1s_ms_now();
    finalize_for_gallium(clone, device->screen);
+   uint64_t x1s_t1 = x1s_ms_now();
    /* RWA_PRINT_NIR=1: every stage as it is handed to the driver, on stderr */
    if (getenv("RWA_PRINT_NIR"))
       nir_print_shader(clone, stderr);
@@ -6792,6 +6803,14 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
                   ? pipe->create_vs_state(pipe, &templ)
                   : pipe->create_fs_state(pipe, &templ);
+   {
+      uint64_t x1s_t2 = x1s_ms_now();
+      if (x1s_t2 - x1s_t0 >= 200)
+         fprintf(stderr, "RWA TIME %s stage: finalize %llu ms, driver compile %llu ms, %u NIR instrs\n",
+                 nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
+                 (unsigned long long)(x1s_t1 - x1s_t0), (unsigned long long)(x1s_t2 - x1s_t1),
+                 nir_shader_get_entrypoint(clone) ? nir_shader_get_entrypoint(clone)->ssa_alloc : 0);
+   }
    if (!cso)
       say(why, why_size, "%s would not compile the %s stage",
           device->screen->get_name(device->screen),
@@ -7670,9 +7689,12 @@ rwa_render_create(struct rwa_device *device,
                             shape->fragment_constant_count);
    const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = num_ffc };
    const char *error;
+   uint64_t x1s_a0 = x1s_ms_now();
    nir_shader *fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,
                                fragment_entry, &fopts, device->nir_options, &render->finfo,
                                &error);
+   if (x1s_ms_now() - x1s_a0 >= 200)
+      fprintf(stderr, "RWA TIME air_to_nir fragment %llu ms\n", (unsigned long long)(x1s_ms_now() - x1s_a0));
    if (!fs) {
       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
       goto fail;
