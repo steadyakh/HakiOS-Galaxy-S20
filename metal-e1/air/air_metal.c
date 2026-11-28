@@ -24,6 +24,7 @@
  * reason in an NSError that an application will show a person.
  */
 
+#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -739,6 +740,37 @@ promote16_instr(nir_builder *b, nir_instr *instr, void *data)
          acc = nir_ior(b, acc, nir_ishl_imm(b, q, k * bits));
       }
       rep = acc;
+      break;
+   }
+   /* the rest softpipe's nir_to_tgsi has no case for, on the ones it has */
+   case nir_op_unpack_half_2x16_split_x:
+      rep = nir_channel(b, nir_unpack_half_2x16(b, s0), 0);
+      break;
+   case nir_op_unpack_half_2x16_split_y:
+      rep = nir_channel(b, nir_unpack_half_2x16(b, s0), 1);
+      break;
+   case nir_op_pack_half_2x16_split:
+      rep = nir_pack_half_2x16(b, nir_vec2(b, s0, nir_ssa_for_alu_src(b, alu, 1)));
+      break;
+   case nir_op_fquantize2f16: {
+      nir_def *c[4];
+      for (unsigned k = 0; k < s0->num_components; k++)
+         c[k] = nir_channel(b, nir_unpack_half_2x16(b, nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, s0, k),
+                                                                                        nir_imm_float(b, 0.0f)))), 0);
+      rep = nir_vec(b, c, s0->num_components);
+      break;
+   }
+   case nir_op_fisfinite:
+      rep = nir_flt(b, nir_fabs(b, s0), nir_imm_float(b, INFINITY));
+      break;
+   case nir_op_uhadd: {
+      nir_def *s1 = nir_ssa_for_alu_src(b, alu, 1);
+      rep = nir_iadd(b, nir_iand(b, s0, s1), nir_ushr_imm(b, nir_ixor(b, s0, s1), 1));
+      break;
+   }
+   case nir_op_ihadd: {
+      nir_def *s1 = nir_ssa_for_alu_src(b, alu, 1);
+      rep = nir_iadd(b, nir_iand(b, s0, s1), nir_ishr_imm(b, nir_ixor(b, s0, s1), 1));
       break;
    }
    case nir_op_ubfe:
