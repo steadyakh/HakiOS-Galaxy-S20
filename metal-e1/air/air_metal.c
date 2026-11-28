@@ -641,6 +641,14 @@ rwa_device_open(char *why, size_t why_size)
     * computing the answer on the processor at a thousandth of the speed.
     */
    bool software = debug_get_bool_option("RWA_SOFTWARE", false);
+#if defined(GALLIUM_PANFROST)
+   /* No GPU to open (iOS 27 before its GPU driver, or a kernel without mali=1): draw with
+    * softpipe on the CPU rather than have no device. RWA_GPU_ONLY=1 keeps the refusal.
+    * (The probe's descriptor stays open when there is a GPU: one per process.) */
+   if (!software && !debug_get_bool_option("RWA_GPU_ONLY", false) &&
+       drmOpenWithType("panfrost", NULL, DRM_NODE_RENDER) < 0)
+      software = true;
+#endif
    device->software = software;
 
 #ifdef GALLIUM_FREEDRENO

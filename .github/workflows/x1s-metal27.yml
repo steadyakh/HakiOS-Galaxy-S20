@@ -1,0 +1,132 @@
+# Public source-only build. SDKs stay on the ephemeral Linux runner.
+name: x1s metal ios27 (arm64e)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios27-metal]
+    paths:
+      - 'metal-e1/**'
+      - '.github/workflows/x1s-metal27.yml'
+      - 'tools/package-metal.py'
+permissions:
+  contents: read
+concurrency:
+  group: x1s-metal27-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  THEOS: /home/runner/theos
+  DRIVERS: softpipe,panfrost
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: hakios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: port
+          persist-credentials: false
+      - name: Read pinned upstream
+        id: upstream
+        working-directory: port
+        run: |
+          base=$(tr -d '\r\n' < patches/UPSTREAM_BASE)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: oosexgang/hakios-xnu-kernel
+          ref: ${{ steps.upstream.outputs.sha }}
+          path: hakios
+          persist-credentials: false
+      - name: Apply the public patches in order
+        run: |
+          export LC_ALL=C
+          for p in ../port/patches/*/*.patch; do
+            echo "Applying $p"
+            git apply --check "$p"
+            git apply "$p"
+          done
+          test -f tools/mesa/panfrost-retain.patch
+      - name: Packages
+        timeout-minutes: 20
+        run: |
+          apt_opts="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          for try in 1 2 3; do sudo timeout 300 apt-get $apt_opts update && break; done
+          for try in 1 2 3; do
+            sudo timeout 600 apt-get $apt_opts install -y git curl tar xz-utils make build-essential clang lld llvm \
+              flex bison m4 perl python3 python3-venv autoconf automake libtool uuid-dev libssl-dev cpio \
+              meson ninja-build && break
+          done
+
+      - name: theos's Linux iOS toolchain and the iPhoneOS 16.5 SDK
+        run: |
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fsSL --retry 3 https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz \
+            | tar -xJ -C "$THEOS/toolchain"
+          test -x "$THEOS/toolchain/linux/iphone/bin/ld"
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$THEOS/sdks-git"
+          git -C "$THEOS/sdks-git" sparse-checkout set iPhoneOS16.5.sdk
+          ln -s ../sdks-git/iPhoneOS16.5.sdk "$THEOS/sdks/iPhoneOS16.5.sdk"
+
+      - name: The kernel's compiler wrapper (xnu-deps stage 1)
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          xnu-deps/setup.sh --stage1 > logs/xnu-deps.log 2>&1 || { tail -n 60 logs/xnu-deps.log; exit 1; }
+          ls -la xnu-deps/host/bin/xnu-clang
+
+      - name: Mesa (arm64e, softpipe + panfrost)
+        run: |
+          set -o pipefail
+          # iOS 27's processes are arm64e (their PAC lowered on disk); a library they load must say arm64e too
+          sed -i "s/'-arch', 'arm64'/'-arch', 'arm64e'/g" tools/mk-mesa.sh
+          grep -c "'-arch', 'arm64e'" tools/mk-mesa.sh
+          DRIVERS=softpipe,panfrost tools/mk-mesa.sh 2>&1 | tee logs/mesa-build.log | tail -n 30
+      - name: E1 Metal library and plug-in (AIR=1, source only on GitHub)
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          # xnu-env puts the cctools (install_name_tool, nm, xnu-clang) on PATH;
+          # mk-mesa.sh made a venv with mako for meson's ninja regenerate. Each
+          # Actions step is a fresh shell, so restore both here.
+          source ./xnu-env.sh
+          B=xnu-deps/build/mesa
+          MESA=$B/mesa-25.0.7
+          BUILD=$B/build-softpipe-panfrost
+          test -x "$B/venv/bin/python3"
+          export PATH="$PWD/$B/venv/bin:$PATH"
+          # The E1 AIR sources are MIT and live in the public repo; nothing of
+          # Apple's or Samsung's is fetched. They are copied into the ephemeral
+          # build tree, patched there, and discarded when the runner ends.
+          test -d "$MESA/src/compiler/air"     # our GL frontend is present
+          test -d "$MESA/src/hakios-drm"       # our DRM shim is present
+          rm -rf "$MESA/src/compiler/redwoodair"
+          cp -r ../port/metal-e1/air "$MESA/src/compiler/redwoodair"
+          patch -s --no-backup-if-mismatch -d "$MESA" -p1 < ../port/metal-e1/meson.patch
+          ninja -C "$BUILD" src/gallium/drivers/panfrost/libredwoodair.dylib 2>&1 | tail -n 20
+          mkdir -p metal-e1-build
+          llvm-strip -x -o metal-e1-build/libredwoodair.dylib \
+            "$BUILD/src/gallium/drivers/panfrost/libredwoodair.dylib"
+          install_name_tool -id /redwood/lib/libredwoodair.dylib metal-e1-build/libredwoodair.dylib
+          echo "libredwoodair.dylib: $(stat -c %s metal-e1-build/libredwoodair.dylib) bytes, " \
+               "$(nm -gU metal-e1-build/libredwoodair.dylib | grep -c ' _rwa_') rwa_* functions"
+          # The plug-in is compiled from the MIT donor sources with the same
+          # kernel compiler wrapper and flags E1 uses, with HakiosGPU in place
+          # of RedwoodGPU. It dlopens libredwoodair by its install name.
+          DYN="xnu-clang -arch arm64e -isysroot $THEOS/sdks/iPhoneOS16.5.sdk -O1"
+          $DYN -bundle -framework Foundation -framework IOKit -framework Metal -lobjc \
+            -o metal-e1-build/RedwoodMetal \
+            ../port/metal-e1/userland/redwoodmetal.m ../port/metal-e1/userland/redwooddrawable.m
+          echo "RedwoodMetal: $(stat -c %s metal-e1-build/RedwoodMetal) bytes"
+      - name: Package E1 Metal outputs
+        run: python3 ../port/tools/package-metal.py . ../port ../out-metal-e1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x1s-metal-e1-ios27-arm64e
+          path: out-metal-e1/
+          retention-days: 14
+          if-no-files-found: error
