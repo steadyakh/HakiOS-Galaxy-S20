@@ -8,6 +8,7 @@
 #import <objc/message.h>
 #include <stdio.h>
 #include <string.h>
+#include <dlfcn.h>
 
 typedef struct { double x; double y; } SBPoint;
 typedef struct { double width; double height; } SBSize;
@@ -137,14 +138,90 @@ static void sbwall_try_install(void) {
             ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
                 host, sel_registerName("insertSubview:atIndex:"), wall, 0);
             ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel_registerName("setHidden:"), NO);
-            fprintf(stderr, "sbwall: installed in %s/%s (%.0fx%.0f)\n",
+            fprintf(stderr, "x1s-ul: sbwall: installed in %s/%s (%.0fx%.0f)\n",
                     [NSStringFromClass([target class]) UTF8String],
                     [NSStringFromClass([host class]) UTF8String],
                     b.size.width, b.size.height);
         } @catch (NSException *ex) {
-            fprintf(stderr, "sbwall: caught exception %s: %s\n",
+            fprintf(stderr, "x1s-ul: sbwall: caught exception %s: %s\n",
                     ex.name ? [ex.name UTF8String] : "?",
                     ex.reason ? [ex.reason UTF8String] : "?");
+        }
+    }
+}
+
+/*
+ * Speed (6 Dec, from the A21s iOS 27 port, which runs Liquid Glass at up to 60 fps on a Mali-G52):
+ * iOS 27's glass is drawn by one shader of ~23,700 instructions over every backdrop pixel; t258 measured
+ * 42 s to compile it and 136-481 ms per frame. Two cures, both in every process this library is put in:
+ *   1. Reduce Transparency switched on at run time (_AXSSetEnhanceBackgroundContrastEnabled), again after 3 s,
+ *      as a plist key alone did not take (t268 still drew the glass shader);
+ *   2. CABackdropLayer's scale (the resolution the backdrop is blurred at) at most 0.25.
+ * /private/var/local/backdrop-scale (a number between 0 and 1) changes the cap; 1 turns the cap off.
+ */
+static double gBDMax = 0.25;
+static double (*gBDScale)(id, SEL);
+static void (*gBDSetScale)(id, SEL, double);
+
+static double sb_bd_scale(id self, SEL _cmd) {
+    double s = gBDScale ? gBDScale(self, _cmd) : gBDMax;
+    return (s <= 0.0 || s > gBDMax) ? gBDMax : s;
+}
+
+static void sb_bd_set_scale(id self, SEL _cmd, double s) {
+    if (s > gBDMax) s = gBDMax;
+    if (gBDSetScale) gBDSetScale(self, _cmd, s);
+}
+
+static void sb_reduce_transparency(void) {
+    void *ah = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
+    void (*set)(unsigned char) = (void (*)(unsigned char))dlsym(ah ? ah : RTLD_DEFAULT, "_AXSSetEnhanceBackgroundContrastEnabled");
+    unsigned char (*get)(void) = (unsigned char (*)(void))dlsym(ah ? ah : RTLD_DEFAULT, "_AXSEnhanceBackgroundContrastEnabled");
+    int before = get ? (int)get() : -1;
+    if (set) set(1);
+    fprintf(stderr, "x1s-ul: %s: Reduce Transparency %d -> %d (setter %s)\n", getprogname(), before,
+            get ? (int)get() : -1, set ? "found" : "MISSING");
+}
+
+static void sb_clamp_backdrops(void) {
+    double want = 0.25;
+    FILE *f = fopen("/private/var/local/backdrop-scale", "r");
+    if (f) {
+        double v = 0;
+        if (fscanf(f, "%lf", &v) == 1) want = v;
+        fclose(f);
+    }
+    if (want <= 0.0 || want >= 1.0) {
+        fprintf(stderr, "x1s-ul: %s: backdrop scale not capped (%.2f)\n", getprogname(), want);
+        return;
+    }
+    Class cls = objc_getClass("CABackdropLayer");
+    if (!cls) {
+        fprintf(stderr, "x1s-ul: %s: no CABackdropLayer class\n", getprogname());
+        return;
+    }
+    gBDMax = want;
+    Method g = class_getInstanceMethod(cls, sel_registerName("scale"));
+    Method s = class_getInstanceMethod(cls, sel_registerName("setScale:"));
+    if (g) gBDScale = (double (*)(id, SEL))method_setImplementation(g, (IMP)sb_bd_scale);
+    if (s) gBDSetScale = (void (*)(id, SEL, double))method_setImplementation(s, (IMP)sb_bd_set_scale);
+    fprintf(stderr, "x1s-ul: %s: CABackdropLayer scale capped at %.2f (getter %d, setter %d)\n", getprogname(),
+            gBDMax, g != NULL, s != NULL);
+}
+
+__attribute__((constructor))
+static void sbspeed_init(void) {
+    @autoreleasepool {
+        @try {
+            sb_clamp_backdrops();
+            if (getprogname() && strcmp(getprogname(), "SpringBoard") == 0) {
+                sb_reduce_transparency();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    sb_reduce_transparency();
+                });
+            }
+        } @catch (NSException *ex) {
+            fprintf(stderr, "x1s-ul: speed setup caught %s\n", ex.name ? [ex.name UTF8String] : "?");
         }
     }
 }
@@ -153,7 +230,7 @@ __attribute__((constructor))
 static void sbwall_init(void) {
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "SpringBoard") != 0) return;
-    fprintf(stderr, "sbwall: loaded in SpringBoard (arm64e, safe)\n");
+    fprintf(stderr, "x1s-ul: sbwall: loaded in SpringBoard (arm64e, safe)\n");
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (!timer) return;
