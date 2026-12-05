@@ -1,0 +1,32 @@
+diff --git a/tools/mesa/valhall-demote.patch b/tools/mesa/valhall-demote.patch
+new file mode 100644
+index 0000000..fb0abb3
+--- /dev/null
++++ b/tools/mesa/valhall-demote.patch
+@@ -0,0 +1,26 @@
++--- a/src/panfrost/compiler/bifrost_compile.c
+++++ b/src/panfrost/compiler/bifrost_compile.c
++@@ -1980,6 +1980,23 @@
++       bi_discard_f32(b, bi_zero(), bi_zero(), BI_CMPF_EQ);
++       break;
++ 
+++   /* x1s: Metal's discard_fragment() reaches here as demote (the AIR front end); 25.0.7 printed "Unhandled
+++    * intrinsic demote" and emitted nothing. Packed as Mesa main does. */
+++   case nir_intrinsic_demote_if: {
+++      bi_index src0 = bi_src_index(&instr->src[0]);
+++      unsigned bs = nir_src_bit_size(instr->src[0]);
+++      assert(bs == 16 || bs == 32);
+++
+++      if (bs == 16)
+++         src0 = bi_half(src0, false);
+++      bi_discard_b32(b, src0);
+++      break;
+++   }
+++
+++   case nir_intrinsic_demote:
+++      bi_discard_f32(b, bi_zero(), bi_zero(), BI_CMPF_EQ);
+++      break;
+++
++    case nir_intrinsic_load_sample_positions_pan:
++       bi_collect_v2i32_to(b, dst, bi_fau(BIR_FAU_SAMPLE_POS_ARRAY, false),
++                           bi_fau(BIR_FAU_SAMPLE_POS_ARRAY, true));

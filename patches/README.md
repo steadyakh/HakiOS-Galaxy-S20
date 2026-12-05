@@ -72,3 +72,9 @@ CoreAnimation's iOS 27 ubershader (~24k instructions, ~5000 blocks) took about t
 Mesa 25.0.7's RA: every spill round redoes liveness and interference for one spilled node. After four rounds,
 several nodes are spilled per round (up to 32); the interference loop skips dead nodes eight at a time; liveness
 compares with memcmp. Prints `x1s bi_ra: N spill rounds, M nodes spilled` to stderr when it spills.
+
+## Valhall demote (18)
+
+Metal's `discard_fragment()` reaches the Bifrost back end as `demote`/`demote_if` from the AIR front end. Mesa
+25.0.7 printed "Unhandled intrinsic demote" and emitted nothing (the pixel was drawn anyway). Packed as Mesa main
+does: a DISCARD.
