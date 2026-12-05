@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "air_metal.h"
 
@@ -6384,6 +6385,7 @@ struct rwa_render {
    unsigned lazy_color_format[8];
    unsigned lazy_color_count;
    bool lazy_no_depth;
+   struct rwa_bg_job *bg_job;   /* x1s 6 Dec: a huge fragment stage compiling on its own thread */
    void *blend, *dsa, *rast, *velem;
    struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
 
@@ -6823,8 +6825,22 @@ ubo_read_extents(nir_shader *nir, unsigned ext[PIPE_MAX_CONSTANT_BUFFERS])
 }
 
 static void *
+make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shader *nir,
+                  const unsigned *color_format, unsigned color_count, bool no_depth,
+                  unsigned *ubo_extent, char *why, size_t why_size);
+
+static void *
 make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color_format,
                unsigned color_count, bool no_depth, unsigned *ubo_extent, char *why, size_t why_size)
+{
+   return make_stage_cso_on(device, device->pipe, nir, color_format, color_count, no_depth,
+                            ubo_extent, why, why_size);
+}
+
+static void *
+make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shader *nir,
+                  const unsigned *color_format, unsigned color_count, bool no_depth,
+                  unsigned *ubo_extent, char *why, size_t why_size)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    if (!clone) {
@@ -6855,7 +6871,6 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
    /* counted now: the driver owns (and frees) the shader once it has it */
    unsigned x1s_ssa = x1s_count_instrs(clone, NULL);
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
-   struct pipe_context *pipe = device->pipe;
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
                   ? pipe->create_vs_state(pipe, &templ)
                   : pipe->create_fs_state(pipe, &templ);
@@ -8093,12 +8108,139 @@ fail:
 }
 
 void
+rwa_render_destroy(struct rwa_render *render);
+
+/*
+ * x1s, 6 Dec (t269): iOS 27's Liquid Glass fragment stages (A3Xghfc, A2Xghfc: ~23,700 NIR instructions) take
+ * ~40 s each in Panfrost's compiler. Compiled at their first draw (t239's lazy path) they froze the render
+ * server, and with it the whole screen, for 39-42 s - the owner's swipe to the home screen stopped half way.
+ * A stage of RWA_ASYNC_MIN instructions or more (default 4000; 0 = never) is now compiled on a thread of its own,
+ * on a Gallium context of its own (Panfrost's shader pools are per context and not locked); its draws are
+ * skipped until it is ready, so the frame goes on without that effect. A compiled shader belongs to the screen
+ * and any context of it may bind it.
+ */
+struct rwa_bg_job {
+   struct rwa_device *device;
+   nir_shader *nir;
+   unsigned color_format[8], color_count;
+   bool no_depth;
+   unsigned ubo_extent[PIPE_MAX_CONSTANT_BUFFERS];
+   void *cso;
+   int state;          /* 1 compiling, 2 done, 3 failed */
+   bool orphan;        /* its pipeline went away first: the thread frees it */
+   char name[80];
+};
+static pthread_mutex_t rwa_bg_compile_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t rwa_bg_job_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct pipe_context *rwa_bg_pipe;
+
+static void *
+rwa_bg_compile(void *arg)
+{
+   struct rwa_bg_job *job = arg;
+   char why[256] = "";
+   void *cso = NULL;
+
+   pthread_mutex_lock(&rwa_bg_compile_lock);
+   if (!rwa_bg_pipe)
+      rwa_bg_pipe = job->device->screen->context_create(job->device->screen, NULL, 0);
+   uint64_t t0 = x1s_ms_now();
+   if (rwa_bg_pipe)
+      cso = make_stage_cso_on(job->device, rwa_bg_pipe, job->nir, job->color_format, job->color_count,
+                              job->no_depth, job->ubo_extent, why, sizeof(why));
+   pthread_mutex_unlock(&rwa_bg_compile_lock);
+   ralloc_free(job->nir);
+   job->nir = NULL;
+   fprintf(stderr, "RWA LAZY %s compiled in the background in %llu ms%s%s
+", job->name,
+           (unsigned long long)(x1s_ms_now() - t0), cso ? "" : " -- FAILED: ",
+           cso ? "" : (rwa_bg_pipe ? why : "no second context"));
+
+   pthread_mutex_lock(&rwa_bg_job_lock);
+   job->cso = cso;
+   job->state = cso ? 2 : 3;
+   bool orphan = job->orphan;
+   pthread_mutex_unlock(&rwa_bg_job_lock);
+   if (orphan) {
+      if (cso) {
+         pthread_mutex_lock(&rwa_bg_compile_lock);
+         rwa_bg_pipe->delete_fs_state(rwa_bg_pipe, cso);
+         pthread_mutex_unlock(&rwa_bg_compile_lock);
+      }
+      free(job);
+   }
+   return NULL;
+}
+
+/* 1: compiling on its own thread now (draws skipped), 0: compile it here as before */
+static int
+rwa_bg_start(struct rwa_render *render, const char *fname)
+{
+   static int min_instrs = -1;
+   if (min_instrs < 0) {
+      const char *e = getenv("RWA_ASYNC_MIN");
+      min_instrs = e ? atoi(e) : 4000;
+   }
+   if (min_instrs <= 0)
+      return 0;
+   unsigned n = x1s_count_instrs(render->lazy_fs, NULL);
+   if (n < (unsigned)min_instrs)
+      return 0;
+   struct rwa_bg_job *job = calloc(1, sizeof(*job));
+   if (!job)
+      return 0;
+   job->nir = nir_shader_clone(NULL, render->lazy_fs);
+   if (!job->nir) {
+      free(job);
+      return 0;
+   }
+   job->device = render->device;
+   job->color_count = render->lazy_color_count;
+   memcpy(job->color_format, render->lazy_color_format, sizeof(job->color_format));
+   job->no_depth = render->lazy_no_depth;
+   job->state = 1;
+   snprintf(job->name, sizeof(job->name), "%s", fname);
+
+   pthread_attr_t attr;
+   pthread_t th;
+   pthread_attr_init(&attr);
+   pthread_attr_setstacksize(&attr, 16u << 20);
+   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+   int rc = pthread_create(&th, &attr, rwa_bg_compile, job);
+   pthread_attr_destroy(&attr);
+   if (rc != 0) {
+      ralloc_free(job->nir);
+      free(job);
+      return 0;
+   }
+   render->bg_job = job;
+   fprintf(stderr, "RWA LAZY %s (%u instructions) compiling in the background; its draws wait
+", fname, n);
+   return 1;
+}
+
+void
 rwa_render_destroy(struct rwa_render *render)
 {
    RWA_GUARD();
    if (!render)
       return;
    struct pipe_context *pipe = render->device->pipe;
+
+   if (render->bg_job) {
+      struct rwa_bg_job *job = render->bg_job;
+      pthread_mutex_lock(&rwa_bg_job_lock);
+      bool running = job->state == 1;
+      if (running)
+         job->orphan = true;      /* the thread frees it when it is done */
+      pthread_mutex_unlock(&rwa_bg_job_lock);
+      if (!running) {
+         if (job->cso)
+            pipe->delete_fs_state(pipe, job->cso);
+         free(job);
+      }
+      render->bg_job = NULL;
+   }
 
    /* Unbound before deleted, each of them, for the reason delete_compute_state and
     * rwa_sampler_destroy give: a Gallium context holds a pointer to the state bound in
@@ -8198,6 +8340,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   if (!render->fs_cso && render->bg_job) {
+      struct rwa_bg_job *job = render->bg_job;
+      pthread_mutex_lock(&rwa_bg_job_lock);
+      int st = job->state;
+      pthread_mutex_unlock(&rwa_bg_job_lock);
+      if (st == 1)
+         return 0;                /* still compiling: this effect is left out of the frame */
+      render->bg_job = NULL;
+      if (st == 2) {
+         render->fs_cso = job->cso;
+         memcpy(render->fs_ubo_extent, job->ubo_extent, sizeof(render->fs_ubo_extent));
+      }
+      free(job);
+      if (!render->fs_cso) {
+         say(why, why_size, "%s failed to compile in the background", fname);
+         return -1;
+      }
+   }
+   if (!render->fs_cso && render->lazy_fs && rwa_bg_start(render, fname))
+      return 0;
    if (!render->fs_cso && render->lazy_fs) {
       uint64_t t0 = x1s_ms_now();
       render->fs_cso = make_stage_cso(device, render->lazy_fs, render->lazy_color_format,
