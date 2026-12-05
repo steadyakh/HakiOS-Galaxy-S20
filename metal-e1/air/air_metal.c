@@ -8151,8 +8151,7 @@ rwa_bg_compile(void *arg)
    pthread_mutex_unlock(&rwa_bg_compile_lock);
    ralloc_free(job->nir);
    job->nir = NULL;
-   fprintf(stderr, "RWA LAZY %s compiled in the background in %llu ms%s%s
-", job->name,
+   fprintf(stderr, "RWA LAZY %s compiled in the background in %llu ms%s%s\n", job->name,
            (unsigned long long)(x1s_ms_now() - t0), cso ? "" : " -- FAILED: ",
            cso ? "" : (rwa_bg_pipe ? why : "no second context"));
 
@@ -8214,8 +8213,7 @@ rwa_bg_start(struct rwa_render *render, const char *fname)
       return 0;
    }
    render->bg_job = job;
-   fprintf(stderr, "RWA LAZY %s (%u instructions) compiling in the background; its draws wait
-", fname, n);
+   fprintf(stderr, "RWA LAZY %s (%u instructions) compiling in the background; its draws wait\n", fname, n);
    return 1;
 }
 
