@@ -58,3 +58,10 @@ this GPU.  makes those kernels return nil instead of aborting. Adapted from E1
 Mesa 25.0.7's Valhall packer (`va_pack_widen`) aborted on 8-bit swizzles the Mali-G77 has in hardware
 (b0011, b2233, b1032, b3210, b2301), which CoreAnimation's iOS 27 shaders reach ("Invalid 8-bit widen";
 the window server died after about three minutes of compiling). Adds them as Mesa main packs them.
+
+## Valhall point size from the Metal front end (16)
+
+A vertex shader whose outputs arrive already lowered to intrinsics (the AIR front end) has no mediump mark on
+its point size store, so Mesa 25.0.7 kept it 32-bit and then dereferenced NULL looking for the 16-bit psiz write
+of the no-psiz variant (`bi_compile_variant`, the window server's SIGSEGV at 0x38). The store is marked mediump
+before `nir_lower_mediump_io`, and a missing write no longer crashes.

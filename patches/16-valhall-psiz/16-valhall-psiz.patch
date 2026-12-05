@@ -1,0 +1,63 @@
+diff --git a/tools/mesa/valhall-psiz-mediump.patch b/tools/mesa/valhall-psiz-mediump.patch
+new file mode 100644
+index 0000000..cea29a2
+--- /dev/null
++++ b/tools/mesa/valhall-psiz-mediump.patch
+@@ -0,0 +1,57 @@
++--- a/src/panfrost/compiler/bifrost_compile.c
+++++ b/src/panfrost/compiler/bifrost_compile.c
++@@ -5381,6 +5381,26 @@
++       NIR_PASS(_, nir, bifrost_nir_lower_load_output);
++    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
++       if (gpu_id >= 0x9000) {
+++         /* x1s: the point size is only lowered to 16 bits when its store says mediump, which the GL front end's
+++          * variable gives it; a shader that arrives with its outputs already lowered to intrinsics (the Metal AIR
+++          * front end) has none, the store stays 32-bit and the no_psiz variant below finds no psiz write */
+++         nir_foreach_function_impl(impl, nir) {
+++            nir_foreach_block(block, impl) {
+++               nir_foreach_instr(instr, block) {
+++                  if (instr->type != nir_instr_type_intrinsic)
+++                     continue;
+++                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+++                  if (intr->intrinsic != nir_intrinsic_store_output &&
+++                      intr->intrinsic != nir_intrinsic_store_per_view_output)
+++                     continue;
+++                  nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+++                  if (sem.location == VARYING_SLOT_PSIZ && !sem.medium_precision) {
+++                     sem.medium_precision = 1;
+++                     nir_intrinsic_set_io_semantics(intr, sem);
+++                  }
+++               }
+++            }
+++         }
++          NIR_PASS(_, nir, nir_lower_mediump_io, nir_var_shader_out,
++                   BITFIELD64_BIT(VARYING_SLOT_PSIZ), false);
++       }
++@@ -5813,17 +5833,19 @@
++          }
++       }
++ 
++-      assert(write != NULL);
+++      /* x1s: never a NULL dereference here (t236/t237: a 32-bit point size store, so none was found and
+++       * write->flow crashed the window server); the variant is then the shader unchanged */
+++      if (write != NULL) {
+++         /* NOP it out, preserving its flow control. TODO: maybe DCE */
+++         if (write->flow) {
+++            bi_builder b = bi_init_builder(ctx, bi_before_instr(write));
+++            bi_instr *nop = bi_nop(&b);
+++            nop->flow = write->flow;
+++         }
++ 
++-      /* NOP it out, preserving its flow control. TODO: maybe DCE */
++-      if (write->flow) {
++-         bi_builder b = bi_init_builder(ctx, bi_before_instr(write));
++-         bi_instr *nop = bi_nop(&b);
++-         nop->flow = write->flow;
+++         bi_remove_instruction(write);
++       }
++ 
++-      bi_remove_instruction(write);
++-
++       info->vs.no_psiz_offset = binary->size;
++       bi_pack_valhall(ctx, binary);
++    }
