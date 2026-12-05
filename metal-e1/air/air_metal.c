@@ -7890,7 +7890,10 @@ rwa_render_create(struct rwa_device *device,
     */
    if (!render->generated_vertex)
       link_varyings_by_name(fs, &render->finfo, &render->vinfo);
-   if (device->software && !debug_get_bool_option("RWA_EAGER", false)) {
+   /* x1s t239: on the GPU too. CoreAnimation's warmup_shaders() (iOS 27, before the display server exists)
+    * creates every pipeline it may ever use and waits for all of them; Panfrost needs ~55 s for each variant of its
+    * ubershader, so no frame came in 15 minutes. Compiling at the first draw costs only what is drawn. */
+   if (!debug_get_bool_option("RWA_EAGER", false)) {
       render->lazy_fs = fs;      /* under render->mem_ctx: it lives as long as the pipeline */
       render->lazy_color_count = MIN2(shape->color_count, 8);
       for (unsigned k = 0; k < render->lazy_color_count; k++)
