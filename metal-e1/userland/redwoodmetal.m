@@ -3444,6 +3444,15 @@ static char x1s_heap_charge_key;
 		 * specification was declined 80 times over 42 lives of backboardd before the
 		 * vertex layout existed, and that number had to be counted by hand. */
 		RW_AGAIN('E', "PSO", "this render pipeline is refused: %s\n", why);
+		{
+			/* x1s 6 Dec: always reaches the kernel log (t269: CoreAnimation aborted backboardd in
+			 * create_variable_blur_mip_surface -> create_pipeline_state and no reason was kept) */
+			static unsigned said;
+			if (said++ < 40) {
+				fprintf(stderr, "x1s-ul: PSO refused (%s): %s\n",
+				    [descriptor label] ? [[descriptor label] UTF8String] : "no label", why);
+			}
+		}
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	/* and what the library made of it, in GALLIUM's bits: for any mask but All, None,
