@@ -136,7 +136,7 @@ jobs:
             -o metal-e1-build/RedwoodMetal \
             ../port/metal-e1/userland/redwoodmetal.m ../port/metal-e1/userland/redwooddrawable.m
           echo "RedwoodMetal: $(stat -c %s metal-e1-build/RedwoodMetal) bytes"
-          $DYN -dynamiclib -framework Foundation -framework UIKit -framework QuartzCore -lobjc \
+          $DYN -dynamiclib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
             -install_name /redwood/lib/libredwood-sb.dylib \
             -o metal-e1-build/libredwood-sb.dylib \
             ../port/metal-e1/userland/sbwall.m
