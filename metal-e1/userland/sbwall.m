@@ -1,7 +1,7 @@
 /*
- * sbwall.m: Lightweight native arm64e wallpaper stand-in for SpringBoard on iOS 27.
- * Uses pure Objective-C runtime (links ONLY Foundation + libobjc, zero UIKit/QuartzCore
- * SDK link dependencies) with ARC so it loads cleanly on iOS 27.
+ * sbwall.m: Safe native arm64e wallpaper stand-in for SpringBoard on iOS 27.
+ * Pure ObjC runtime + ARC, wrapped in @try/@catch, loads /redwood/wallpaper.png
+ * via UIImageView (with deep-blue UIColor fallback). Zero CGColorRef/CoreGraphics.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -31,118 +31,121 @@ static id sb_color(double r, double g, double b, double a) {
 }
 
 static id sb_make_view(SBRect bounds) {
-    Class UIViewCls = objc_getClass("UIView");
-    Class CAGradCls = objc_getClass("CAGradientLayer");
-    if (!UIViewCls) return nil;
+    Class UIImageCls = objc_getClass("UIImage");
+    Class UIImageViewCls = objc_getClass("UIImageView");
+    if (UIImageCls && UIImageViewCls) {
+        id img = ((id (*)(id, SEL, id))objc_msgSend)(
+            (id)UIImageCls, sel_registerName("imageWithContentsOfFile:"), @"/redwood/wallpaper.png");
+        if (img) {
+            id iv = ((id (*)(id, SEL, SBRect))objc_msgSend)(
+                sb_msg0((id)UIImageViewCls, "alloc"), sel_registerName("initWithFrame:"), bounds);
+            if (iv) {
+                ((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), img);
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(iv, sel_registerName("setContentMode:"), 2 /* ScaleAspectFill */);
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(iv, sel_registerName("setClipsToBounds:"), YES);
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(iv, sel_registerName("setTag:"), kSBWallTag);
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(iv, sel_registerName("setUserInteractionEnabled:"), NO);
+                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(iv, sel_registerName("setAutoresizingMask:"), 18);
+                return iv;
+            }
+        }
+    }
 
+    Class UIViewCls = objc_getClass("UIView");
+    if (!UIViewCls) return nil;
     id v = ((id (*)(id, SEL, SBRect))objc_msgSend)(
         sb_msg0((id)UIViewCls, "alloc"), sel_registerName("initWithFrame:"), bounds);
     if (!v) return nil;
-
     ((void (*)(id, SEL, NSInteger))objc_msgSend)(v, sel_registerName("setTag:"), kSBWallTag);
     ((void (*)(id, SEL, BOOL))objc_msgSend)(v, sel_registerName("setUserInteractionEnabled:"), NO);
-    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(v, sel_registerName("setAutoresizingMask:"), 18 /* flex W|H */);
-
-    id bg = sb_color(0.06, 0.16, 0.38, 1.0);
+    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(v, sel_registerName("setAutoresizingMask:"), 18);
+    id bg = sb_color(0.08, 0.24, 0.50, 1.0);
     if (bg) {
         ((void (*)(id, SEL, id))objc_msgSend)(v, sel_registerName("setBackgroundColor:"), bg);
-    }
-
-    if (CAGradCls) {
-        id g = sb_msg0((id)CAGradCls, "layer");
-        if (g) {
-            ((void (*)(id, SEL, SBRect))objc_msgSend)(g, sel_registerName("setFrame:"), bounds);
-            id c1 = sb_color(0.05, 0.12, 0.32, 1.0);
-            id c2 = sb_color(0.08, 0.28, 0.55, 1.0);
-            id c3 = sb_color(0.16, 0.46, 0.68, 1.0);
-            id c4 = sb_color(0.07, 0.18, 0.38, 1.0);
-            if (c1 && c2 && c3 && c4) {
-                id cg1 = sb_msg0(c1, "CGColor");
-                id cg2 = sb_msg0(c2, "CGColor");
-                id cg3 = sb_msg0(c3, "CGColor");
-                id cg4 = sb_msg0(c4, "CGColor");
-                if (cg1 && cg2 && cg3 && cg4) {
-                    NSArray *colors = @[cg1, cg2, cg3, cg4];
-                    ((void (*)(id, SEL, id))objc_msgSend)(g, sel_registerName("setColors:"), colors);
-                    ((void (*)(id, SEL, id))objc_msgSend)(g, sel_registerName("setLocations:"), @[@0.0, @0.38, @0.72, @1.0]);
-                    SBPoint sp = {0.15, 0.0}, ep = {0.85, 1.0};
-                    ((void (*)(id, SEL, SBPoint))objc_msgSend)(g, sel_registerName("setStartPoint:"), sp);
-                    ((void (*)(id, SEL, SBPoint))objc_msgSend)(g, sel_registerName("setEndPoint:"), ep);
-                    id layer = sb_msg0(v, "layer");
-                    if (layer) {
-                        ((void (*)(id, SEL, id, unsigned))objc_msgSend)(
-                            layer, sel_registerName("insertSublayer:atIndex:"), g, 0);
-                    }
-                }
-            }
-        }
     }
     return v;
 }
 
 static void sbwall_try_install(void) {
     @autoreleasepool {
-        Class UIAppCls = objc_getClass("UIApplication");
-        if (!UIAppCls) return;
-        id app = sb_msg0((id)UIAppCls, "sharedApplication");
-        if (!app) return;
+        @try {
+            Class UIAppCls = objc_getClass("UIApplication");
+            if (!UIAppCls) return;
+            id app = sb_msg0((id)UIAppCls, "sharedApplication");
+            if (!app) return;
 
-        NSMutableArray *all = [NSMutableArray array];
-        SEL scenesSel = sel_registerName("connectedScenes");
-        if ([app respondsToSelector:scenesSel]) {
-            NSSet *scenes = sb_msg0(app, "connectedScenes");
-            SEL winSel = sel_registerName("windows");
-            for (id s in scenes) {
-                if ([s respondsToSelector:winSel]) {
-                    NSArray *ws = sb_msg0(s, "windows");
-                    if (ws.count) [all addObjectsFromArray:ws];
+            NSMutableArray *all = [NSMutableArray array];
+            SEL scenesSel = sel_registerName("connectedScenes");
+            if ([app respondsToSelector:scenesSel]) {
+                id scenes = sb_msg0(app, "connectedScenes");
+                SEL winSel = sel_registerName("windows");
+                for (id s in scenes) {
+                    if ([s respondsToSelector:winSel]) {
+                        NSArray *ws = sb_msg0(s, "windows");
+                        if (ws.count) [all addObjectsFromArray:ws];
+                    }
                 }
             }
-        }
-        if (all.count == 0 && [app respondsToSelector:sel_registerName("windows")]) {
-            NSArray *ws = sb_msg0(app, "windows");
-            if (ws.count) [all addObjectsFromArray:ws];
-        }
-        if (all.count == 0) return;
-
-        id target = nil;
-        double bestLevel = 1e9;
-        for (id w in all) {
-            NSString *cls = NSStringFromClass([w class]);
-            if ([cls rangeOfString:@"Wallpaper" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                target = w;
-                break;
+            if (all.count == 0 && [app respondsToSelector:sel_registerName("windows")]) {
+                NSArray *ws = sb_msg0(app, "windows");
+                if (ws.count) [all addObjectsFromArray:ws];
             }
-        }
-        if (!target) {
+            if (all.count == 0) return;
+
+            id target = nil;
+            double bestLevel = 1e9;
             for (id w in all) {
-                BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
-                SBRect b = sb_bounds(w);
-                double lvl = ((double (*)(id, SEL))objc_msgSend)(w, sel_registerName("windowLevel"));
-                if (!hidden && b.size.width >= 300.0 && b.size.height >= 500.0 && lvl < bestLevel) {
-                    bestLevel = lvl;
+                NSString *cls = NSStringFromClass([w class]);
+                if ([cls rangeOfString:@"Wallpaper" options:NSCaseInsensitiveSearch].location != NSNotFound) {
                     target = w;
+                    break;
                 }
             }
-        }
-        if (!target) return;
+            if (!target) {
+                for (id w in all) {
+                    BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
+                    SBRect b = sb_bounds(w);
+                    double lvl = ((double (*)(id, SEL))objc_msgSend)(w, sel_registerName("windowLevel"));
+                    if (!hidden && b.size.width >= 300.0 && b.size.height >= 500.0 && lvl < bestLevel) {
+                        bestLevel = lvl;
+                        target = w;
+                    }
+                }
+            }
+            if (!target) return;
 
-        id existing = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-            target, sel_registerName("viewWithTag:"), kSBWallTag);
-        if (existing) {
-            ((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("sendSubviewToBack:"), existing);
-            return;
-        }
+            id host = target;
+            if ([target respondsToSelector:sel_registerName("rootViewController")]) {
+                id rvc = sb_msg0(target, "rootViewController");
+                if (rvc && [rvc respondsToSelector:sel_registerName("view")]) {
+                    id rv = sb_msg0(rvc, "view");
+                    if (rv) host = rv;
+                }
+            }
 
-        SBRect b = sb_bounds(target);
-        if (b.size.width < 100.0 || b.size.height < 100.0) return;
-        id wall = sb_make_view(b);
-        if (!wall) return;
-        ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
-            target, sel_registerName("insertSubview:atIndex:"), wall, 0);
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel_registerName("setHidden:"), NO);
-        fprintf(stderr, "sbwall: installed in %s (%.0fx%.0f)\n",
-                [NSStringFromClass([target class]) UTF8String], b.size.width, b.size.height);
+            id existing = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
+                host, sel_registerName("viewWithTag:"), kSBWallTag);
+            if (existing) {
+                ((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("sendSubviewToBack:"), existing);
+                return;
+            }
+
+            SBRect b = sb_bounds(host);
+            if (b.size.width < 100.0 || b.size.height < 100.0) return;
+            id wall = sb_make_view(b);
+            if (!wall) return;
+            ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
+                host, sel_registerName("insertSubview:atIndex:"), wall, 0);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel_registerName("setHidden:"), NO);
+            fprintf(stderr, "sbwall: installed in %s/%s (%.0fx%.0f)\n",
+                    [NSStringFromClass([target class]) UTF8String],
+                    [NSStringFromClass([host class]) UTF8String],
+                    b.size.width, b.size.height);
+        } @catch (NSException *ex) {
+            fprintf(stderr, "sbwall: caught exception %s: %s\n",
+                    ex.name ? [ex.name UTF8String] : "?",
+                    ex.reason ? [ex.reason UTF8String] : "?");
+        }
     }
 }
 
@@ -150,13 +153,13 @@ __attribute__((constructor))
 static void sbwall_init(void) {
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "SpringBoard") != 0) return;
-    fprintf(stderr, "sbwall: loaded in SpringBoard (arm64e, pure runtime)\n");
+    fprintf(stderr, "sbwall: loaded in SpringBoard (arm64e, safe)\n");
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (!timer) return;
     dispatch_source_set_timer(timer,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
-        (uint64_t)(4 * NSEC_PER_SEC),
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+        (uint64_t)(5 * NSEC_PER_SEC),
         (uint64_t)(1 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(timer, ^{
         sbwall_try_install();
