@@ -52,3 +52,9 @@ Metal stays available to other processes. Adapted from E1 (MIT, credited in CRED
 With , Metal Performance Shaders asserts in SpringBoard when its kernels cannot run on
 this GPU.  makes those kernels return nil instead of aborting. Adapted from E1
 (MIT, credited in CREDITS.md); opt-in.
+
+## Valhall 8-bit swizzles (15)
+
+Mesa 25.0.7's Valhall packer (`va_pack_widen`) aborted on 8-bit swizzles the Mali-G77 has in hardware
+(b0011, b2233, b1032, b3210, b2301), which CoreAnimation's iOS 27 shaders reach ("Invalid 8-bit widen";
+the window server died after about three minutes of compiling). Adds them as Mesa main packs them.

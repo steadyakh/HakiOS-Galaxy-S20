@@ -1,0 +1,27 @@
+diff --git a/tools/mesa/valhall-8bit-swizzles.patch b/tools/mesa/valhall-8bit-swizzles.patch
+new file mode 100644
+index 0000000..a05fb9a
+--- /dev/null
++++ b/tools/mesa/valhall-8bit-swizzles.patch
+@@ -0,0 +1,21 @@
++--- a/src/panfrost/compiler/valhall/va_pack.c
+++++ b/src/panfrost/compiler/valhall/va_pack.c
++@@ -274,6 +274,18 @@
++          return VA_SWIZZLES_8_BIT_B2222;
++       case BI_SWIZZLE_B3333:
++          return VA_SWIZZLES_8_BIT_B3333;
+++      /* the hardware has these too (ISA.xml "Swizzles (8-bit)"); Mesa main packs them, 25.0.7 aborted on them
+++       * (x1s t235: CoreAnimation's shaders, "Invalid 8-bit widen: IADD.v4u8 ... .b0011") */
+++      case BI_SWIZZLE_H10:
+++         return VA_SWIZZLES_8_BIT_B2301;
+++      case BI_SWIZZLE_B0011:
+++         return VA_SWIZZLES_8_BIT_B0011;
+++      case BI_SWIZZLE_B2233:
+++         return VA_SWIZZLES_8_BIT_B2233;
+++      case BI_SWIZZLE_B1032:
+++         return VA_SWIZZLES_8_BIT_B1032;
+++      case BI_SWIZZLE_B3210:
+++         return VA_SWIZZLES_8_BIT_B3210;
++       default:
++          invalid_instruction(I, "8-bit widen");
++       }
