@@ -2897,6 +2897,107 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (NSString *)name          { return @"redwood-softpipe"; }
 @end
 
+/* x1s (from ios-b1lte B1L-0256): MTLHeap for RenderBox (draws Home Screen app icons). */
+@interface RedwoodMetalHeap : NSObject
+- (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
+- (void)redwoodGiveBack:(NSUInteger)bytes;
+@end
+
+@interface RedwoodMetalHeapCharge : NSObject {
+@public
+	RedwoodMetalHeap *_heap;
+	NSUInteger _bytes;
+}
+@end
+@implementation RedwoodMetalHeapCharge
+- (void)dealloc
+{
+	[_heap redwoodGiveBack:_bytes];
+	[_heap release];
+	[super dealloc];
+}
+@end
+
+static char x1s_heap_charge_key;
+
+@implementation RedwoodMetalHeap {
+	id _device;
+	NSString *_label;
+	NSUInteger _size, _used, _storageMode, _cpuCacheMode, _hazardTrackingMode, _resourceOptions;
+}
+- (instancetype)initWithDevice:(id)device descriptor:(id)d
+{
+	if ((self = [super init]) != nil) {
+		_device = [device retain];
+		_size = [d respondsToSelector:@selector(size)] ? (NSUInteger)[d size] : 0;
+		_storageMode = [d respondsToSelector:@selector(storageMode)] ? (NSUInteger)[d storageMode] : 0;
+		_cpuCacheMode = [d respondsToSelector:@selector(cpuCacheMode)] ? (NSUInteger)[d cpuCacheMode] : 0;
+		_hazardTrackingMode = [d respondsToSelector:@selector(hazardTrackingMode)] ? (NSUInteger)[d hazardTrackingMode] : 0;
+		_resourceOptions = [d respondsToSelector:@selector(resourceOptions)] ? (NSUInteger)[d resourceOptions] : 0;
+	}
+	return self;
+}
+- (void)dealloc
+{
+	[_device release];
+	[_label release];
+	[super dealloc];
+}
+- (id)device                                { return _device; }
+- (NSString *)label                         { return _label; }
+- (void)setLabel:(NSString *)label          { NSString *old = _label; _label = [label copy]; [old release]; }
+- (NSUInteger)size                          { return _size; }
+- (NSUInteger)currentAllocatedSize          { return _size; }
+- (NSUInteger)usedSize                      { @synchronized (self) { return _used; } }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+	(void)alignment;
+	@synchronized (self) { return _size > _used ? _size - _used : 0; }
+}
+- (NSUInteger)storageMode                   { return _storageMode; }
+- (NSUInteger)cpuCacheMode                  { return _cpuCacheMode; }
+- (NSUInteger)hazardTrackingMode            { return _hazardTrackingMode; }
+- (NSUInteger)resourceOptions               { return _resourceOptions; }
+- (NSInteger)type                           { return 0; }
+- (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
+- (void)redwoodGiveBack:(NSUInteger)bytes   { @synchronized (self) { _used -= bytes <= _used ? bytes : _used; } }
+- (id)redwoodCharge:(NSUInteger)bytes for:(id)resource
+{
+	if (resource == nil) {
+		return nil;
+	}
+	BOOL full = NO;
+	@synchronized (self) {
+		full = bytes > (_size > _used ? _size - _used : 0);
+		if (!full) {
+			_used += bytes;
+		}
+	}
+	if (full) {
+		[resource release];
+		return nil;
+	}
+	RedwoodMetalHeapCharge *charge = [[RedwoodMetalHeapCharge alloc] init];
+	charge->_heap = [self retain];
+	charge->_bytes = bytes;
+	objc_setAssociatedObject(resource, &x1s_heap_charge_key, charge, OBJC_ASSOCIATION_RETAIN);
+	[charge release];
+	return resource;
+}
+- (id)newTextureWithDescriptor:(id)descriptor
+{
+	MTLSizeAndAlign sa = [_device heapTextureSizeAndAlignWithDescriptor:descriptor];
+	return [self redwoodCharge:sa.size for:[_device newTextureWithDescriptor:descriptor]];
+}
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
+{
+	MTLSizeAndAlign sa = [_device heapBufferSizeAndAlignWithLength:length options:options];
+	return [self redwoodCharge:sa.size for:[_device newBufferWithLength:length options:options]];
+}
+- (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset { (void)descriptor; (void)offset; return nil; }
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options offset:(NSUInteger)offset { (void)length; (void)options; (void)offset; return nil; }
+@end
+
 @implementation RedwoodMetalDevice
 
 + (void)load
@@ -4167,18 +4268,42 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (NSUInteger)iosurfaceTextureAlignmentBytes         { return 64; }
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 64; }
 
-/* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
- * contract allows nil and a zero size-and-align, so these decline rather than lie. */
-- (id)newHeapWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+/* x1s (from ios-b1lte B1L-0256): MTLHeap for RenderBox app icons. */
+- (id)newHeapWithDescriptor:(id)descriptor
+{
+	if (descriptor == nil) {
+		return nil;
+	}
+	NSUInteger sz = [descriptor respondsToSelector:@selector(size)] ? (NSUInteger)[descriptor size] : 0;
+	NSInteger tp = [descriptor respondsToSelector:@selector(type)] ? (NSInteger)[descriptor type] : 0;
+	if (sz == 0 || tp != 0) {
+		return nil;
+	}
+	return [[RedwoodMetalHeap alloc] initWithDevice:self descriptor:descriptor];
+}
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	(void)length; (void)options;
-	return (MTLSizeAndAlign){ 0, 0 };
+	(void)options;
+	return (MTLSizeAndAlign){ (length + 4095) & ~(NSUInteger)4095, 4096 };
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor
 {
-	(void)descriptor;
-	return (MTLSizeAndAlign){ 0, 0 };
+	if (descriptor == nil) {
+		return (MTLSizeAndAlign){ 0, 0 };
+	}
+	NSUInteger w = [descriptor width] ?: 1, h = [descriptor height] ?: 1, z = [descriptor depth] ?: 1, bytes = 0;
+	NSUInteger levels = [descriptor mipmapLevelCount] ?: 1;
+	NSUInteger layers = ([descriptor arrayLength] ?: 1) * ([descriptor sampleCount] ?: 1);
+	NSUInteger tt = [descriptor textureType];
+	if (tt == 5 || tt == 6) {
+		layers *= 6;
+	}
+	for (NSUInteger l = 0; l < levels; l++) {
+		bytes += w * h * z;
+		w = w > 1 ? w / 2 : 1; h = h > 1 ? h / 2 : 1; z = z > 1 ? z / 2 : 1;
+	}
+	bytes *= layers * 8;
+	return (MTLSizeAndAlign){ (bytes + 4095) & ~(NSUInteger)4095, 4096 };
 }
 
 /* Everything else the two protocols require and this driver has not built. Each returns the

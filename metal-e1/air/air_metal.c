@@ -1937,7 +1937,9 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * given the sampled binding.
     */
    unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
-                    RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW;
+                    RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW |
+                    0x20u /* MTLTextureUsageShaderAtomic */ |
+                    0x10000u /* iOS 27 private usage bit */;
    if (shape->usage & ~known) {
       say(why, why_size, "usage bits 0x%x are not MTLTextureUsage's, and this library will "
                          "not guess what they allow", shape->usage & ~known);
