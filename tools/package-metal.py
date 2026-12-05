@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 # Only what the workflow compiles here. No Apple framework, SDK or Samsung file.
-PROGRAMS = ["RedwoodMetal", "libredwoodair.dylib"]
+PROGRAMS = ["RedwoodMetal", "libredwoodair.dylib", "libredwood-sb.dylib"]
 
 def macho_ok(src):
     if src.is_symlink() or not src.is_file():

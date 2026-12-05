@@ -136,13 +136,18 @@ jobs:
             -o metal-e1-build/RedwoodMetal \
             ../port/metal-e1/userland/redwoodmetal.m ../port/metal-e1/userland/redwooddrawable.m
           echo "RedwoodMetal: $(stat -c %s metal-e1-build/RedwoodMetal) bytes"
+          $DYN -dynamiclib -framework Foundation -framework UIKit -framework QuartzCore -lobjc \
+            -install_name /redwood/lib/libredwood-sb.dylib \
+            -o metal-e1-build/libredwood-sb.dylib \
+            ../port/metal-e1/userland/sbwall.m
+          echo "libredwood-sb.dylib: $(stat -c %s metal-e1-build/libredwood-sb.dylib) bytes"
           # iOS 27's dyld wants a code signature on what it maps; ad-hoc is enough for our AMFI
           LDID=$(ls "$THEOS"/toolchain/linux/iphone/bin/ldid 2>/dev/null || command -v ldid || true)
           if [ -z "$LDID" ]; then
             curl -fsSL --retry 3 -o /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
             chmod +x /tmp/ldid; LDID=/tmp/ldid
           fi
-          "$LDID" -S metal-e1-build/RedwoodMetal metal-e1-build/libredwoodair.dylib
+          "$LDID" -S metal-e1-build/RedwoodMetal metal-e1-build/libredwoodair.dylib metal-e1-build/libredwood-sb.dylib
           "$LDID" -h metal-e1-build/RedwoodMetal | head -5
       - name: Package E1 Metal outputs
         run: python3 ../port/tools/package-metal.py . ../port ../out-metal-e1
