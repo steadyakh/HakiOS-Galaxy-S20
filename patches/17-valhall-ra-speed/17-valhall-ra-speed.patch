@@ -1,0 +1,188 @@
+diff --git a/tools/mesa/valhall-ra-batch-spill.patch b/tools/mesa/valhall-ra-batch-spill.patch
+new file mode 100644
+index 0000000..a469232
+--- /dev/null
++++ b/tools/mesa/valhall-ra-batch-spill.patch
+@@ -0,0 +1,182 @@
++--- a/src/panfrost/compiler/bi_ra.c
+++++ b/src/panfrost/compiler/bi_ra.c
++@@ -250,8 +250,7 @@
++ 
++    /* To figure out progress, diff live_in */
++ 
++-   for (unsigned i = 0; (i < temp_count) && !progress; ++i)
++-      progress |= (blk->live_in[i] != live[i]);
+++   progress = memcmp(blk->live_in, live, temp_count) != 0;
++ 
++    ralloc_free(blk->live_in);
++    blk->live_in = live;
++@@ -370,6 +369,16 @@
++          l->affinity[node] &= affinity;
++ 
++          for (unsigned i = 0; i < node_count; ++i) {
+++            /* x1s: live[] is mostly zero in a big shader; skip eight dead nodes at a time */
+++            if ((i & 7) == 0 && i + 8 <= node_count) {
+++               uint64_t word;
+++               memcpy(&word, live + i, sizeof(word));
+++               if (word == 0) {
+++                  i += 7;
+++                  continue;
+++               }
+++            }
+++
++             uint8_t r = live[i];
++ 
++             /* Nodes only interfere if they occupy
++@@ -609,9 +618,35 @@
++ 
++ /* If register allocation fails, find the best spill node */
++ 
++-static signed
++-bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
+++/* x1s: the best `want` nodes (by benefit, best first) into best[]; returns how many. RA of a big shader (CoreAnimation's
+++ * iOS 27 ubershader, ~24k instructions) spilled one node per full liveness + interference pass: minutes per pipeline. */
+++static void
+++bi_spill_keep_best(signed *best, unsigned *benefits, unsigned *have, unsigned want, signed node, unsigned benefit)
+++{
+++   unsigned at = *have;
+++
+++   while (at > 0 && benefits[at - 1] < benefit)
+++      at--;
+++   if (at >= want)
+++      return;
+++   unsigned last = MIN2(*have, want - 1);
+++   for (unsigned j = last; j > at; j--) {
+++      best[j] = best[j - 1];
+++      benefits[j] = benefits[j - 1];
+++   }
+++   best[at] = node;
+++   benefits[at] = benefit;
+++   if (*have < want)
+++      (*have)++;
+++}
+++
+++static unsigned
+++bi_choose_spill_nodes(bi_context *ctx, struct lcra_state *l, signed *best, unsigned want)
++ {
+++   unsigned benefits[32];
+++   unsigned have = 0;
+++
+++   assert(want >= 1 && want <= 32);
++    /* Pick a node satisfying bi_spill_register's preconditions */
++    BITSET_WORD *no_spill =
++       calloc(sizeof(BITSET_WORD), BITSET_WORDS(l->node_count));
++@@ -632,9 +667,6 @@
++       }
++    }
++ 
++-   unsigned best_benefit = 0.0;
++-   signed best_node = -1;
++-
++    if (nodearray_is_sparse(&l->linear[l->spill_node])) {
++       nodearray_sparse_foreach(&l->linear[l->spill_node], elem) {
++          unsigned i = nodearray_sparse_key(elem);
++@@ -650,10 +682,8 @@
++ 
++          unsigned benefit = lcra_count_constraints(l, i);
++ 
++-         if (benefit > best_benefit) {
++-            best_benefit = benefit;
++-            best_node = i;
++-         }
+++         if (benefit > 0)
+++            bi_spill_keep_best(best, benefits, &have, want, i, benefit);
++       }
++    } else {
++       nodearray_value *row = l->linear[l->spill_node].dense;
++@@ -669,15 +699,13 @@
++ 
++          unsigned benefit = lcra_count_constraints(l, i);
++ 
++-         if (benefit > best_benefit) {
++-            best_benefit = benefit;
++-            best_node = i;
++-         }
+++         if (benefit > 0)
+++            bi_spill_keep_best(best, benefits, &have, want, i, benefit);
++       }
++    }
++ 
++    free(no_spill);
++-   return best_node;
+++   return have;
++ }
++ 
++ static unsigned
++@@ -1084,6 +1112,7 @@
++    bool success = false;
++ 
++    unsigned iter_count = 2000; /* max iterations */
+++   unsigned x1s_rounds = 0, x1s_spilled = 0;
++ 
++    /* Number of bytes of memory we've spilled into */
++    unsigned spill_count = ctx->info.tls_size;
++@@ -1116,31 +1145,39 @@
++       if (success) {
++          ctx->info.work_reg_count = 64;
++       } else {
++-         signed spill_node = bi_choose_spill_node(ctx, l);
+++         /* x1s: one node in the first rounds (as before), then more per round: every round is a whole
+++          * liveness and interference pass */
+++         signed spill_nodes[32];
+++         unsigned want = x1s_rounds < 4 ? 1 : MIN2(32, 1 + x1s_rounds / 2);
+++         unsigned n = bi_choose_spill_nodes(ctx, l, spill_nodes, want);
++          lcra_free(l);
++          l = NULL;
+++         x1s_rounds++;
++ 
++-         if (spill_node == -1)
+++         if (n == 0)
++             unreachable("Failed to choose spill node\n");
++ 
++          if (ctx->inputs->is_blend)
++             unreachable("Blend shaders may not spill");
++ 
++-         /* By default, we use packed TLS addressing on Valhall.
++-          * We cannot cross 16 byte boundaries with packed TLS
++-          * addressing. Align to ensure this doesn't happen. This
++-          * could be optimized a bit.
++-          */
++-         if (ctx->arch >= 9)
++-            spill_count = ALIGN_POT(spill_count, 16);
+++         for (unsigned k = 0; k < n; k++) {
+++            /* By default, we use packed TLS addressing on Valhall.
+++             * We cannot cross 16 byte boundaries with packed TLS
+++             * addressing. Align to ensure this doesn't happen. This
+++             * could be optimized a bit.
+++             */
+++            if (ctx->arch >= 9)
+++               spill_count = ALIGN_POT(spill_count, 16);
++ 
++-         spill_count +=
++-            bi_spill_register(ctx, bi_get_index(spill_node), spill_count);
+++            spill_count +=
+++               bi_spill_register(ctx, bi_get_index(spill_nodes[k]), spill_count);
++ 
++-         /* In case the spill affected an instruction with tied
++-          * operands, we need to fix up.
++-          */
++-         bi_coalesce_tied(ctx);
+++            /* In case the spill affected an instruction with tied
+++             * operands, we need to fix up.
+++             */
+++            bi_coalesce_tied(ctx);
+++            x1s_spilled++;
+++         }
++       }
++    }
++ 
++@@ -1148,6 +1185,9 @@
++    assert(l != NULL);
++ 
++    ctx->info.tls_size = spill_count;
+++   if (x1s_rounds)
+++      fprintf(stderr, "x1s bi_ra: %u spill rounds, %u nodes spilled, %u B of TLS\n", x1s_rounds, x1s_spilled,
+++              spill_count);
++    bi_install_registers(ctx, l);
++ 
++    lcra_free(l);

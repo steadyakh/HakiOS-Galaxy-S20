@@ -65,3 +65,10 @@ A vertex shader whose outputs arrive already lowered to intrinsics (the AIR fron
 its point size store, so Mesa 25.0.7 kept it 32-bit and then dereferenced NULL looking for the 16-bit psiz write
 of the no-psiz variant (`bi_compile_variant`, the window server's SIGSEGV at 0x38). The store is marked mediump
 before `nir_lower_mediump_io`, and a missing write no longer crashes.
+
+## Faster register allocation for big shaders (17)
+
+CoreAnimation's iOS 27 ubershader (~24k instructions, ~5000 blocks) took about three minutes per pipeline in
+Mesa 25.0.7's RA: every spill round redoes liveness and interference for one spilled node. After four rounds,
+several nodes are spilled per round (up to 32); the interference loop skips dead nodes eight at a time; liveness
+compares with memcmp. Prints `x1s bi_ra: N spill rounds, M nodes spilled` to stderr when it spills.
