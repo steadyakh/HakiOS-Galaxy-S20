@@ -78,3 +78,9 @@ compares with memcmp. Prints `x1s bi_ra: N spill rounds, M nodes spilled` to std
 Metal's `discard_fragment()` reaches the Bifrost back end as `demote`/`demote_if` from the AIR front end. Mesa
 25.0.7 printed "Unhandled intrinsic demote" and emitted nothing (the pixel was drawn anyway). Packed as Mesa main
 does: a DISCARD.
+
+## Smaller tiler heap (19)
+
+Panfrost makes a 128 MB growable tiler heap per process. The kernel's GPU service has no growable buffers, so it
+is 128 MB of wired kernel memory in every process that opens the GPU, and the kernel refused it ("no memory for a
+buffer of 134217728 bytes"). 16 MB by default; `PAN_TILER_HEAP_MB` (4 to 128) overrides it.

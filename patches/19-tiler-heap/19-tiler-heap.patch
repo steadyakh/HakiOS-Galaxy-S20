@@ -1,0 +1,33 @@
+diff --git a/tools/mesa/pan-tiler-heap.patch b/tools/mesa/pan-tiler-heap.patch
+new file mode 100644
+index 0000000..b517dd4
+--- /dev/null
++++ b/tools/mesa/pan-tiler-heap.patch
+@@ -0,0 +1,27 @@
++--- a/src/gallium/drivers/panfrost/pan_device.c
+++++ b/src/gallium/drivers/panfrost/pan_device.c
++@@ -25,6 +25,7 @@
++  */
++ 
++ #include <xf86drm.h>
+++#include <stdlib.h>
++ 
++ #include "drm-uapi/panfrost_drm.h"
++ #include "util/hash_table.h"
++@@ -118,8 +119,15 @@
++     */
++ 
++    if (dev->arch < 10) {
+++      /* x1s: the kernel's GPU service (HakiosGPU) has no growable buffers: every byte is wired kernel memory from
+++       * the start, in every process that opens the GPU, and 128 MB in one piece was refused (t240). PAN_TILER_HEAP_MB
+++       * (4 to 128) overrides 16. */
+++      const char *heap_env = getenv("PAN_TILER_HEAP_MB");
+++      unsigned heap_mb = heap_env != NULL ? (unsigned)atoi(heap_env) : 16;
+++      if (heap_mb < 4 || heap_mb > 128)
+++         heap_mb = 16;
++       dev->tiler_heap = panfrost_bo_create(
++-         dev, 128 * 1024 * 1024, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
+++         dev, heap_mb * 1024 * 1024, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
++       if (!dev->tiler_heap)
++          goto err_free_kmod_dev;
++    }
