@@ -8178,7 +8178,7 @@ rwa_bg_start(struct rwa_render *render, const char *fname)
    static int min_instrs = -1;
    if (min_instrs < 0) {
       const char *e = getenv("RWA_ASYNC_MIN");
-      min_instrs = e ? atoi(e) : 4000;
+      min_instrs = e ? atoi(e) : 0;   /* off by default: t270 hung (the second context never finished) */
    }
    if (min_instrs <= 0)
       return 0;
