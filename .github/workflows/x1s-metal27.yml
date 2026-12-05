@@ -121,6 +121,8 @@ jobs:
           fi
           ninja -C "$BUILD" src/gallium/drivers/panfrost/libredwoodair.dylib 2>&1 | tail -n 20
           mkdir -p metal-e1-build
+          # the unstripped library too (its own symbols only, ours and Mesa's): crash addresses on the phone are named with it
+          mkdir -p ../out-metal-e1-symbols && cp "$BUILD/src/gallium/drivers/panfrost/libredwoodair.dylib" ../out-metal-e1-symbols/
           llvm-strip -x -o metal-e1-build/libredwoodair.dylib \
             "$BUILD/src/gallium/drivers/panfrost/libredwoodair.dylib"
           install_name_tool -id /redwood/lib/libredwoodair.dylib metal-e1-build/libredwoodair.dylib
@@ -150,3 +152,9 @@ jobs:
           path: out-metal-e1/
           retention-days: 14
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x1s-metal-e1-symbols
+          path: out-metal-e1-symbols/
+          retention-days: 14
+
