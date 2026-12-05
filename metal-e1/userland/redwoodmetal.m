@@ -9943,3 +9943,79 @@ ensure_function_encoder(void)
 	class_replaceMethod(fn, sel_getUid("newArgumentEncoderWithBufferIndex:reflection:"),
 			    (IMP)rw_function_argument_encoder_reflection, "@@:Q^@");
 }
+
+/*
+ * x1s (t243, 5 Dec): selectors iOS 26/27's QuartzCore and Metal send that this driver's classes did not have. The window
+ * server died on the first frame with "-[RedwoodMetalCommandBuffer setResponsibleTaskIDs:count:]: unrecognized
+ * selector". The list is ios-b1lte's (userspace/metal/scion/hakiosmetal_air.m, b2l_answer_abstract_stubs: answered for
+ * iOS 26) and AdrenoMetal's (setResponsibleTaskIDs for iPadOS 27). class_addMethod only adds: a method a class here
+ * defines itself is never replaced; one it only inherits (Metal's abstract stubs that throw) is overridden.
+ */
+static void rw_x1s_nop0(id self, SEL _cmd) { (void)self; (void)_cmd; }
+static void rw_x1s_nop1(id self, SEL _cmd, id a) { (void)self; (void)_cmd; (void)a; }
+static void rw_x1s_nop_n(id self, SEL _cmd, const void *p, NSUInteger n) { (void)self; (void)_cmd; (void)p; (void)n; }
+static void rw_x1s_nop_qq(id self, SEL _cmd, NSUInteger a, NSUInteger b) { (void)self; (void)_cmd; (void)a; (void)b; }
+static BOOL rw_x1s_no(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+static NSInteger rw_x1s_zero(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
+static uint64_t rw_x1s_self_id(id self, SEL _cmd) { (void)_cmd; return (uint64_t)(uintptr_t)self; }
+
+static void
+rw_x1s_vertex_buffer_stride(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger stride, NSUInteger index)
+{
+	(void)_cmd; (void)stride;       /* the pipeline's vertex descriptor already has the stride */
+	((void (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(self, sel_getUid("setVertexBuffer:offset:atIndex:"),
+	    buffer, offset, index);
+}
+
+static id
+rw_x1s_texture_iosurface_slice(id self, SEL _cmd, id descriptor, void *surface, NSUInteger plane, NSUInteger slice)
+{
+	(void)_cmd;
+	if (slice != 0) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id, void *, NSUInteger))objc_msgSend)(self,
+	    sel_getUid("newTextureWithDescriptor:iosurface:plane:"), descriptor, surface, plane);
+}
+
+static void
+rw_x1s_add(const char *class_name, const char *selector, IMP imp, const char *types)
+{
+	Class cls = objc_getClass(class_name);
+
+	if (cls != Nil && class_addMethod(cls, sel_getUid(selector), imp, types)) {
+		m2m_log('I', "DEV", "x1s: %s answers %s (iOS 26/27 selector)\n", class_name, selector);
+	}
+}
+
+__attribute__((constructor)) static void
+rw_x1s_ios27_selectors(void)
+{
+	static const char *const holders[] = { "RedwoodMetalCommandBuffer", "RedwoodMetalCommandQueue",
+	    "RedwoodMetalRenderEncoder", "RedwoodMetalComputeEncoder", "RedwoodMetalBlitEncoder" };
+
+	for (unsigned h = 0; h < sizeof(holders) / sizeof(holders[0]); h++) {
+		rw_x1s_add(holders[h], "useResidencySet:", (IMP)rw_x1s_nop1, "v@:@");
+		rw_x1s_add(holders[h], "addResidencySet:", (IMP)rw_x1s_nop1, "v@:@");
+		rw_x1s_add(holders[h], "removeResidencySet:", (IMP)rw_x1s_nop1, "v@:@");
+		rw_x1s_add(holders[h], "useResidencySets:count:", (IMP)rw_x1s_nop_n, "v@:^@Q");
+		rw_x1s_add(holders[h], "addResidencySets:count:", (IMP)rw_x1s_nop_n, "v@:^@Q");
+		rw_x1s_add(holders[h], "removeResidencySets:count:", (IMP)rw_x1s_nop_n, "v@:^@Q");
+	}
+	rw_x1s_add("RedwoodMetalCommandBuffer", "setResponsibleTaskIDs:count:", (IMP)rw_x1s_nop_n, "v@:^vQ");
+	rw_x1s_add("RedwoodMetalCommandBuffer", "encodeConditionalAbortEvent:", (IMP)rw_x1s_nop1, "v@:@");
+	rw_x1s_add("RedwoodMetalRenderEncoder", "insertSplit", (IMP)rw_x1s_nop0, "v@:");
+	rw_x1s_add("RedwoodMetalComputeEncoder", "insertSplit", (IMP)rw_x1s_nop0, "v@:");
+	rw_x1s_add("RedwoodMetalRenderEncoder", "barrierAfterQueueStages:beforeStages:", (IMP)rw_x1s_nop_qq, "v@:QQ");
+	rw_x1s_add("RedwoodMetalComputeEncoder", "barrierAfterQueueStages:beforeStages:", (IMP)rw_x1s_nop_qq, "v@:QQ");
+	rw_x1s_add("RedwoodMetalBlitEncoder", "barrierAfterQueueStages:beforeStages:", (IMP)rw_x1s_nop_qq, "v@:QQ");
+	rw_x1s_add("RedwoodMetalRenderEncoder", "setVertexBuffer:offset:attributeStride:atIndex:",
+	    (IMP)rw_x1s_vertex_buffer_stride, "v@:@QQQ");
+	rw_x1s_add("RedwoodMetalDevice", "supportsPlacementSparse", (IMP)rw_x1s_no, "B@:");
+	rw_x1s_add("RedwoodMetalDevice", "newTextureWithDescriptor:iosurface:plane:slice:",
+	    (IMP)rw_x1s_texture_iosurface_slice, "@@:@^vQQ");
+	rw_x1s_add("RedwoodMetalBuffer", "sparseBufferTier", (IMP)rw_x1s_zero, "q@:");
+	rw_x1s_add("RedwoodMetalDepthStencilState", "gpuResourceID", (IMP)rw_x1s_self_id, "Q@:");
+	rw_x1s_add("RedwoodMetalDepthStencilState", "uniqueIdentifier", (IMP)rw_x1s_self_id, "Q@:");
+	rw_x1s_add("RedwoodMetalDepthStencilState", "resourceIndex", (IMP)rw_x1s_zero, "Q@:");
+}
