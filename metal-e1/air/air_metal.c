@@ -1638,6 +1638,11 @@ packed16_served(void)
 static const struct rwa_pixel_format *
 pixel_format(unsigned mtl)
 {
+   /* x1s 6 Dec (t269), the A21s iOS 27 port's DEXR=2: Apple's extended-range XR formats (552 BGRA10_XR, 553 its sRGB,
+    * 554 BGR10_XR, 555 its sRGB) are held as BGRA8Unorm / BGRA8Unorm_sRGB. iOS 27's backdrop blur renders into them;
+    * refused, CoreAnimation aborted backboardd in create_variable_blur_mip_surface -> create_pipeline_state. */
+   if (mtl >= 552 && mtl <= 555)
+      mtl = (mtl & 1) ? 81 : 80;
    if (mtl >= 40 && mtl <= 43 && !packed16_served())
       return NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(rwa_pixel_formats); i++)
