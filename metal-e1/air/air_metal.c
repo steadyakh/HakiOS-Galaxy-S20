@@ -70,8 +70,9 @@
 #include "util/set.h"
 
 /* the Metal driver keeps its own copy of this struct (userland/src/redwoodmetal.m) */
-_Static_assert(sizeof(struct rwa_draw) == 328 && offsetof(struct rwa_draw, viewport) == 296 &&
-               offsetof(struct rwa_draw, color_level) == 304 && offsetof(struct rwa_draw, depth_level) == 320,
+_Static_assert(sizeof(struct rwa_draw) == 336 && offsetof(struct rwa_draw, viewport) == 296 &&
+               offsetof(struct rwa_draw, color_level) == 304 && offsetof(struct rwa_draw, depth_level) == 320 &&
+               offsetof(struct rwa_draw, dontcare_mask) == 328,
                "struct rwa_draw must match userland/src/redwoodmetal.m");
 
 /*
@@ -6911,6 +6912,9 @@ link_varyings_by_name(nir_shader *fs, const struct air_shader_info *finfo,
 static struct pipe_surface *
 texture_surface(struct rwa_device *device, struct rwa_texture *t, unsigned level, unsigned layer);
 
+/* x1s (from ios-b1lte B1L-0485): pan_job.c; weak so softpipe simply loads DontCare as Load */
+extern void panfrost_x1s_dontcare(struct pipe_context *pipe, unsigned buffers) __attribute__((weak));
+
 /*
  * Each colour attachment's own load action (rwa_draw.clear_color_mask): one Gallium clear per
  * attachment that clears, with its own colour, and none for one that loads. PIPE_CLEAR_COLOR
@@ -9072,6 +9076,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                   &vbound, why, why_size) != 0)
       goto unbind;
 
+   /* x1s (B1L-0485): clear MTLLoadActionDontCare attachments for free on Mali TBDR instead of
+    * preloading every tile from DRAM on a fresh batch. */
+   if (draw->dontcare_mask && panfrost_x1s_dontcare) {
+      unsigned dc = 0;
+      for (unsigned i = 0; i < draw->color_count && i < 8; i++)
+         if (((draw->dontcare_mask >> i) & 1) && draw->color[i])
+            dc |= PIPE_CLEAR_COLOR0 << i;
+      if (draw->depth && (draw->dontcare_mask & (1u << 8)) && format_has_depth(draw->depth->res->format))
+         dc |= PIPE_CLEAR_DEPTH;
+      if (draw->depth && (draw->dontcare_mask & (1u << 9)) && format_has_stencil(draw->depth->res->format))
+         dc |= PIPE_CLEAR_STENCIL;
+      if (dc)
+         panfrost_x1s_dontcare(pipe, dc);
+   }
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
     * integer attachment the bits of the float land in the right place when the colour

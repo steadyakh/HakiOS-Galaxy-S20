@@ -334,9 +334,11 @@ struct rwa_draw {
 	const unsigned *color_level;
 	const unsigned *color_layer;
 	unsigned depth_level, depth_layer;
+	unsigned dontcare_mask;        /* x1s (B1L-0485): DontCare loads: colour 0-7, depth 8, stencil 9 */
 };
-_Static_assert(sizeof(struct rwa_draw) == 328 && offsetof(struct rwa_draw, viewport) == 296 &&
-	       offsetof(struct rwa_draw, color_level) == 304 && offsetof(struct rwa_draw, depth_level) == 320,
+_Static_assert(sizeof(struct rwa_draw) == 336 && offsetof(struct rwa_draw, viewport) == 296 &&
+	       offsetof(struct rwa_draw, color_level) == 304 && offsetof(struct rwa_draw, depth_level) == 320 &&
+	       offsetof(struct rwa_draw, dontcare_mask) == 328,
 	       "struct rwa_draw must match tools/mesa/air/air_metal.h");
 
 /*
@@ -2576,6 +2578,7 @@ rw_fc_collect(id function, struct rwa_function_constant *out, unsigned max, NSMu
 	float clearColor[4];
 	BOOL clears;             /* some colour attachment clears (clearMask says which) */
 	unsigned clearMask;      /* bit i: attachment i's load action is Clear */
+	unsigned dontCareMask;   /* x1s (B1L-0485): bit i: attachment i's load action is DontCare (8=Z, 9=S) */
 	float clearColors[8][4]; /* and its clear colour */
 	BOOL clearOnly;          /* a pass with a load action of Clear and no draw */
 	BOOL (^blit)(char *why, size_t size);   /* a blit encoder's command (copied; released below) */
@@ -3009,6 +3012,42 @@ static char x1s_heap_charge_key;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	ensure_spi([self class]);
+
+	/*
+	 * x1s 6 Dec (t280/t281: grey icons, white widgets): only backboardd, the window server, gets the Mali, as
+	 * ios-b1lte B1L-0269 found: with every process on the GPU, iconservicesagent's and WidgetRenderer's pipelines
+	 * go through our translator (refused: "a phi of a struct") and the icons are blank and slow; with no Metal
+	 * device, Apple's own code draws them on the CPU, correctly. Boot-arg rw_gpu_all=1 gives every process the GPU
+	 * again; rw_gpu=a,b,c adds processes by name.
+	 */
+	{
+		static int allowed = -1;
+		if (allowed < 0) {
+			char args[1024] = "", list[256] = "";
+			size_t size = sizeof(args) - 1;
+			const char *me = getprogname(), *at;
+
+			allowed = me != NULL && strcmp(me, "backboardd") == 0;
+			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+				if ((at = strstr(args, "rw_gpu_all=1")) != NULL && (at == args || at[-1] == ' ')) {
+					allowed = 1;
+				}
+				if (!allowed && me != NULL && (at = strstr(args, "rw_gpu=")) != NULL && (at == args || at[-1] == ' ')) {
+					sscanf(at + 7, "%255s", list);
+					for (char *n = strtok(list, ","); n != NULL; n = strtok(NULL, ",")) {
+						if (strcmp(n, me) == 0) {
+							allowed = 1;
+						}
+					}
+				}
+			}
+			fprintf(stderr, "x1s-ul: %s: %s\n", me ? me : "?",
+			    allowed ? "gets the GPU" : "no GPU (Apple's CPU drawing; rw_gpu_all=1 / rw_gpu=NAME for it)");
+		}
+		if (!allowed) {
+			return nil;
+		}
+	}
 
 	self = [super init];
 	if (self == nil) {
@@ -6256,6 +6295,67 @@ rw_write_back_dirty(void)
  * completions come in commit order, as Metal's do): the scheduled handlers now, then the fence,
  * the status, the GPU-wait statistic, and the completed handlers.
  */
+/* x1s (from ios-b1lte B1L-0488): dedicated fence-waiter thread so backboardd doesn't
+ * park/unpark a GCD workqueue thread on every single frame commit. */
+static pthread_mutex_t rw_fw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rw_fw_cv = PTHREAD_COND_INITIALIZER;
+static NSMutableArray *rw_fw_list;
+static int rw_fw_sleeping;
+
+static void *
+rw_fw_main(void *arg)
+{
+	(void)arg;
+	pthread_setname_np("rw.metal.fences");
+	for (;;) {
+		pthread_mutex_lock(&rw_fw_mu);
+		while ([rw_fw_list count] == 0) {
+			rw_fw_sleeping = 1;
+			pthread_cond_wait(&rw_fw_cv, &rw_fw_mu);
+			rw_fw_sleeping = 0;
+		}
+		NSArray *todo = rw_fw_list;
+		rw_fw_list = [[NSMutableArray alloc] init];
+		pthread_mutex_unlock(&rw_fw_mu);
+		@autoreleasepool {
+			for (dispatch_block_t b in todo) {
+				b();
+			}
+		}
+		[todo release];
+	}
+	return NULL;
+}
+
+static void
+rw_fw_add(dispatch_queue_t fallback, dispatch_block_t b)
+{
+	static int started;
+	pthread_mutex_lock(&rw_fw_mu);
+	if (!started) {
+		pthread_attr_t a;
+		pthread_t t;
+		rw_fw_list = [[NSMutableArray alloc] init];
+		pthread_attr_init(&a);
+		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+		pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
+		started = pthread_create(&t, &a, rw_fw_main, NULL) == 0 ? 1 : -1;
+		pthread_attr_destroy(&a);
+	}
+	if (started < 0) {
+		pthread_mutex_unlock(&rw_fw_mu);
+		dispatch_async(fallback, b);
+		return;
+	}
+	dispatch_block_t c = [b copy];
+	[rw_fw_list addObject:c];
+	[c release];
+	if (rw_fw_sleeping) {
+		pthread_cond_signal(&rw_fw_cv);
+	}
+	pthread_mutex_unlock(&rw_fw_mu);
+}
+
 - (void)redwoodAsyncComplete:(void *)fence submitted:(uint64_t)submitted
 {
 	dispatch_queue_t fences = [_queue redwoodFenceQueue];
@@ -6284,7 +6384,7 @@ rw_write_back_dirty(void)
 	[scheduled release];
 	[self retain];
 	enqueued = rw_now_ns();
-	dispatch_async(fences, ^{
+	rw_fw_add(fences, ^{
 		char why[256] = { 0 };
 		uint64_t started = rw_now_ns(), signalled, ended;
 		qos_class_t ran_qos = qos_class_self();
@@ -6854,6 +6954,7 @@ done:
 		 * clear_color for colour then; an older one clears all with attachment 0's) */
 		.clear_color_mask = work->clearMask,
 		.clear_colors = &work->clearColors[0][0],
+		.dontcare_mask = work->dontCareMask,
 		/* The depth attachment, its two load actions, the state that was bound and
 		 * the depth range of the viewport -- which is where the quad's own depth
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
@@ -7353,6 +7454,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		 * clear_color for colour then; an older one clears all with attachment 0's) */
 		.clear_color_mask = work->clearMask,
 		.clear_colors = &work->clearColors[0][0],
+		.dontcare_mask = work->dontCareMask,
 		.depth = [work->depth mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
@@ -7546,6 +7648,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 	float _clearColor[4];
 	BOOL _clears;
 	unsigned _clearMask;
+	unsigned _dontCareMask;
 	float _clearColors[8][4];
 	unsigned _scissor[4];
 	BOOL _hasScissor;
@@ -7625,6 +7728,9 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		/* EVERY attachment's own load action: CoreAnimation's passes clear one
 		 * attachment and load another (a layer group in attachment 1 over the screen in
 		 * attachment 0), and only attachment 0's used to be read -- applied to all */
+		if ([attachment loadAction] == MTLLoadActionDontCare) {
+			_dontCareMask |= 1u << i;
+		}
 		if ([attachment loadAction] == MTLLoadActionClear) {
 			MTLClearColor c = [attachment clearColor];
 
@@ -7674,6 +7780,12 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 
 			_depthLevel = (unsigned)[d level];
 			_depthSlice = (unsigned)([d slice] + [d depthPlane]);
+		}
+		if (ztex != nil && [za loadAction] == MTLLoadActionDontCare) {
+			_dontCareMask |= 1u << 8;
+		}
+		if (stex != nil && [sa loadAction] == MTLLoadActionDontCare) {
+			_dontCareMask |= 1u << 9;
 		}
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];
@@ -7919,6 +8031,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		work->clearColor[i] = _clearColor[i];
 	}
 	work->clearMask = _clearMask;
+	work->dontCareMask = _dontCareMask;
 	memcpy(work->clearColors, _clearColors, sizeof(work->clearColors));
 	work->depth = _depth;
 	work->depthStencilState = _depthStencilState;
@@ -7931,6 +8044,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 	 * draw and nothing else -- Settings' cells came out as their borders (25 October). */
 	_clears = _clearsDepth = _clearsStencil = NO;
 	_clearMask = 0;
+	_dontCareMask = 0;
 	for (unsigned i = 0; i < 4; i++) {
 		work->scissor[i] = _scissor[i];
 	}
@@ -8971,6 +9085,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			work->clearColor[i] = _clearColor[i];
 		}
 		work->clearMask = _clearMask;
+		work->dontCareMask = _dontCareMask;
 		memcpy(work->clearColors, _clearColors, sizeof(work->clearColors));
 		work->depth = _depth;
 		work->clearDepth = _clearDepth;

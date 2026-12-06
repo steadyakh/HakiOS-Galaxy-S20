@@ -93,55 +93,55 @@ static void sbwall_try_install(void) {
             }
             if (all.count == 0) return;
 
-            id target = nil;
-            double bestLevel = 1e9;
+            /* 6 Dec: every wallpaper window (t281: only _SBWallpaperSecureWindow, the lock screen's, got it) */
+            NSMutableArray *targets = [NSMutableArray array];
             for (id w in all) {
                 NSString *cls = NSStringFromClass([w class]);
                 if ([cls rangeOfString:@"Wallpaper" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                    target = w;
-                    break;
+                    [targets addObject:w];
                 }
             }
-            if (!target) {
+            if (targets.count == 0) {
+                id best = nil;
+                double bestLevel = 1e9;
                 for (id w in all) {
                     BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
                     SBRect b = sb_bounds(w);
                     double lvl = ((double (*)(id, SEL))objc_msgSend)(w, sel_registerName("windowLevel"));
                     if (!hidden && b.size.width >= 300.0 && b.size.height >= 500.0 && lvl < bestLevel) {
                         bestLevel = lvl;
-                        target = w;
+                        best = w;
                     }
                 }
+                if (best) [targets addObject:best];
             }
-            if (!target) return;
-
-            id host = target;
-            if ([target respondsToSelector:sel_registerName("rootViewController")]) {
-                id rvc = sb_msg0(target, "rootViewController");
-                if (rvc && [rvc respondsToSelector:sel_registerName("view")]) {
-                    id rv = sb_msg0(rvc, "view");
-                    if (rv) host = rv;
+            for (id target in targets) {
+                id host = target;
+                if ([target respondsToSelector:sel_registerName("rootViewController")]) {
+                    id rvc = sb_msg0(target, "rootViewController");
+                    if (rvc && [rvc respondsToSelector:sel_registerName("view")]) {
+                        id rv = sb_msg0(rvc, "view");
+                        if (rv) host = rv;
+                    }
                 }
+                id existing = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
+                    host, sel_registerName("viewWithTag:"), kSBWallTag);
+                if (existing) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("sendSubviewToBack:"), existing);
+                    continue;
+                }
+                SBRect b = sb_bounds(host);
+                if (b.size.width < 100.0 || b.size.height < 100.0) continue;
+                id wall = sb_make_view(b);
+                if (!wall) continue;
+                ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
+                    host, sel_registerName("insertSubview:atIndex:"), wall, 0);
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel_registerName("setHidden:"), NO);
+                fprintf(stderr, "x1s-ul: sbwall: installed in %s/%s (%.0fx%.0f)\n",
+                        [NSStringFromClass([target class]) UTF8String],
+                        [NSStringFromClass([host class]) UTF8String],
+                        b.size.width, b.size.height);
             }
-
-            id existing = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-                host, sel_registerName("viewWithTag:"), kSBWallTag);
-            if (existing) {
-                ((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("sendSubviewToBack:"), existing);
-                return;
-            }
-
-            SBRect b = sb_bounds(host);
-            if (b.size.width < 100.0 || b.size.height < 100.0) return;
-            id wall = sb_make_view(b);
-            if (!wall) return;
-            ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
-                host, sel_registerName("insertSubview:atIndex:"), wall, 0);
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel_registerName("setHidden:"), NO);
-            fprintf(stderr, "x1s-ul: sbwall: installed in %s/%s (%.0fx%.0f)\n",
-                    [NSStringFromClass([target class]) UTF8String],
-                    [NSStringFromClass([host class]) UTF8String],
-                    b.size.width, b.size.height);
         } @catch (NSException *ex) {
             fprintf(stderr, "x1s-ul: sbwall: caught exception %s: %s\n",
                     ex.name ? [ex.name UTF8String] : "?",

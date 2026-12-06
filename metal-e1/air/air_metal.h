@@ -1398,6 +1398,8 @@ struct rwa_draw {
 	const unsigned *color_level;
 	const unsigned *color_layer;
 	unsigned depth_level, depth_layer;
+	/* x1s (from ios-b1lte B1L-0485): MTLLoadActionDontCare mask (colour 0-7, depth 8, stencil 9) */
+	unsigned dontcare_mask;
 };
 
 /* A pass that clears and draws nothing: the attachments, clear values and `deferred` of
