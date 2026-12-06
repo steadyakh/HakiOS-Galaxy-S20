@@ -1,0 +1,66 @@
+diff --git a/tools/mesa/x1s-shader-cache.patch b/tools/mesa/x1s-shader-cache.patch
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/tools/mesa/x1s-shader-cache.patch
+@@ -0,0 +1,60 @@
++--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
+++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
++@@ -28,7 +28,8 @@
++ 
++ #include "compiler/nir/nir.h"
++ #include "util/blob.h"
++-#include "util/build_id.h"
+++#include <dlfcn.h>
+++#include <mach-o/loader.h>
++ #include "util/disk_cache.h"
++ #include "util/mesa-sha1.h"
++ 
++@@ -163,15 +164,24 @@
++ #ifdef ENABLE_SHADER_CACHE
++    const char *renderer = screen->base.get_name(&screen->base);
++ 
++-   const struct build_id_note *note =
++-      build_id_find_nhdr_for_addr(panfrost_disk_cache_init);
++-   assert(note && build_id_length(note) == 20); /* sha1 */
++-
++-   const uint8_t *id_sha1 = build_id_data(note);
++-   assert(id_sha1);
++-
++-   char timestamp[41];
++-   _mesa_sha1_format(timestamp, id_sha1);
+++   /* x1s (iOS, Mach-O): there is no ELF build-id note; the library's LC_UUID, new at every link, names the
+++    * compiler instead, so a cache from another build is never used. */
+++   char timestamp[41] = "x1s-no-uuid";
+++   Dl_info x1s_info;
+++   if (dladdr((const void *)panfrost_disk_cache_init, &x1s_info) && x1s_info.dli_fbase) {
+++      const struct mach_header_64 *mh = (const struct mach_header_64 *)x1s_info.dli_fbase;
+++      const uint8_t *lp = (const uint8_t *)(mh + 1);
+++      for (uint32_t i = 0; mh->magic == MH_MAGIC_64 && i < mh->ncmds; i++) {
+++         const struct load_command *lc = (const struct load_command *)lp;
+++         if (lc->cmd == LC_UUID) {
+++            const struct uuid_command *u = (const struct uuid_command *)lp;
+++            for (int k = 0; k < 16; k++)
+++               snprintf(timestamp + 2 * k, 3, "%02x", u->uuid[k]);
+++            break;
+++         }
+++         lp += lc->cmdsize;
+++      }
+++   }
++ 
++    /* Consider any flags affecting the compile when caching */
++    uint64_t driver_flags = screen->dev.debug;
++--- a/src/util/disk_cache.c
+++++ b/src/util/disk_cache.c
++@@ -169,6 +169,11 @@
++ 
++  path_fail:
++ 
+++   /* x1s: with no cache directory (MESA_SHADER_CACHE_DISABLE) the queue is still made, so that blob callbacks
+++    * set later (disk_cache_set_callbacks, as Android's EGL blob cache does) receive the puts */
+++   if (!util_queue_is_initialized(&cache->cache_queue) && !disk_cache_init_queue(cache))
+++      goto fail;
+++
++    cache->driver_keys_blob_size = cv_size;
++ 
++    /* Create driver id keys */

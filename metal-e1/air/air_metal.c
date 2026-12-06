@@ -1012,6 +1012,263 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
 }
 
+/*
+ * x1s, 6 Dec: a shader cache that outlives the boot (owner's OK to write to the unused end of userdata, 6 Dec).
+ * iOS 27's Liquid Glass fragment stages take ~40 s each in Panfrost's compiler, at every boot, and the screen
+ * waits for them (t269). Mesa's own cache keeps compiled programs by a key over the shader and the driver build;
+ * with no directory (MESA_SHADER_CACHE_DISABLE) it hands them to two callbacks, as Android's EGL blob cache does
+ * (tools/mesa/x1s-shader-cache.patch keeps its queue for that). The callbacks store them in /dev/rufs_var, the
+ * kernel's 256 MB write window in userdata (ufs_write=1 ufs_win=27000000:65536, the kernel's defaults):
+ *   block 0: header {"X1SSHC01", this library's LC_UUID, end, count}
+ *   then records, each from a 4096-byte boundary: {0x31435358, size, key[20], sum} and the data.
+ * Only backboardd (the window server, which compiles CoreAnimation's shaders) writes; other processes read
+ * what was there when they started. A new build of this library (a new LC_UUID) starts the store afresh.
+ * RWA_SHADER_CACHE=0 turns it off.
+ */
+#include <errno.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach-o/loader.h>
+#include <unistd.h>
+#include "util/disk_cache.h"
+
+#define X1SC_DEV        "/dev/rufs_var"
+#define X1SC_SIZE       (65536ull * 4096ull)
+#define X1SC_BLOCK      4096u
+
+struct x1sc_head {
+   char magic[8];
+   char id[64];
+   uint64_t end;
+   uint32_t count;
+};
+struct x1sc_rec {
+   uint32_t magic;
+   uint32_t size;
+   uint8_t key[20];
+   uint32_t sum;
+};
+struct x1sc_entry {
+   uint8_t key[20];
+   uint32_t size;
+   uint64_t off;
+};
+static struct {
+   pthread_mutex_t lock;
+   int fd;
+   bool writer;
+   struct x1sc_head head;
+   struct x1sc_entry *e;
+   unsigned n, cap;
+   unsigned hits, misses, saved;
+} x1sc = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
+
+static uint32_t
+x1sc_sum(const uint8_t *p, size_t n)
+{
+   uint32_t a = 1, b = 0;
+   for (size_t i = 0; i < n; i++) {
+      a = (a + p[i]) % 65521;
+      b = (b + a) % 65521;
+   }
+   return (b << 16) | a;
+}
+
+static uint64_t
+x1sc_round(uint64_t v)
+{
+   return (v + X1SC_BLOCK - 1) & ~(uint64_t)(X1SC_BLOCK - 1);
+}
+
+static void
+x1sc_uuid(char *out, size_t size)
+{
+   Dl_info info;
+   snprintf(out, size, "x1s-no-uuid");
+   if (!dladdr((const void *)x1sc_uuid, &info) || !info.dli_fbase)
+      return;
+   const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+   const uint8_t *lp = (const uint8_t *)(mh + 1);
+   for (uint32_t i = 0; mh->magic == MH_MAGIC_64 && i < mh->ncmds; i++) {
+      const struct load_command *lc = (const struct load_command *)lp;
+      if (lc->cmd == LC_UUID) {
+         const struct uuid_command *u = (const struct uuid_command *)lp;
+         for (int k = 0; k < 16; k++)
+            snprintf(out + 2 * k, size - 2 * k, "%02x", u->uuid[k]);
+         return;
+      }
+      lp += lc->cmdsize;
+   }
+}
+
+static bool
+x1sc_write_head(void)
+{
+   uint8_t *blk = calloc(1, X1SC_BLOCK);
+   if (!blk)
+      return false;
+   memcpy(blk, &x1sc.head, sizeof(x1sc.head));
+   bool ok = pwrite(x1sc.fd, blk, X1SC_BLOCK, 0) == (ssize_t)X1SC_BLOCK;
+   free(blk);
+   return ok;
+}
+
+static void
+x1sc_add(const uint8_t *key, uint32_t size, uint64_t off)
+{
+   if (x1sc.n == x1sc.cap) {
+      unsigned cap = x1sc.cap ? x1sc.cap * 2 : 256;
+      struct x1sc_entry *e = realloc(x1sc.e, cap * sizeof(*e));
+      if (!e)
+         return;
+      x1sc.e = e;
+      x1sc.cap = cap;
+   }
+   memcpy(x1sc.e[x1sc.n].key, key, 20);
+   x1sc.e[x1sc.n].size = size;
+   x1sc.e[x1sc.n].off = off;
+   x1sc.n++;
+}
+
+static struct x1sc_entry *
+x1sc_find(const void *key)
+{
+   for (unsigned i = 0; i < x1sc.n; i++)
+      if (memcmp(x1sc.e[i].key, key, 20) == 0)
+         return &x1sc.e[i];
+   return NULL;
+}
+
+static void
+x1sc_put(const void *key, signed long key_size, const void *value, signed long value_size)
+{
+   if (key_size != 20 || value_size <= 0 || value_size > (16 << 20))
+      return;
+   pthread_mutex_lock(&x1sc.lock);
+   if (x1sc.fd < 0 || !x1sc.writer || x1sc_find(key)) {
+      pthread_mutex_unlock(&x1sc.lock);
+      return;
+   }
+   uint64_t need = x1sc_round(sizeof(struct x1sc_rec) + (uint64_t)value_size);
+   if (x1sc.head.end + need > X1SC_SIZE) {
+      pthread_mutex_unlock(&x1sc.lock);
+      return;
+   }
+   uint8_t *buf = calloc(1, need);
+   if (buf) {
+      struct x1sc_rec r = { .magic = 0x31435358, .size = (uint32_t)value_size,
+                            .sum = x1sc_sum(value, (size_t)value_size) };
+      memcpy(r.key, key, 20);
+      memcpy(buf, &r, sizeof(r));
+      memcpy(buf + sizeof(r), value, (size_t)value_size);
+      uint64_t at = x1sc.head.end;
+      if (pwrite(x1sc.fd, buf, need, (off_t)at) == (ssize_t)need) {
+         x1sc.head.end = at + need;
+         x1sc.head.count++;
+         if (x1sc_write_head()) {
+            x1sc_add(key, (uint32_t)value_size, at);
+            if (x1sc.saved++ < 60)
+               fprintf(stderr, "x1s-ul: shader cache: saved %ld bytes (%u entries, %llu KB used)\n",
+                       value_size, x1sc.head.count, (unsigned long long)(x1sc.head.end >> 10));
+         }
+      } else {
+         fprintf(stderr, "x1s-ul: shader cache: write at %llu failed: %s\n", (unsigned long long)at, strerror(errno));
+      }
+      free(buf);
+   }
+   pthread_mutex_unlock(&x1sc.lock);
+}
+
+static signed long
+x1sc_get(const void *key, signed long key_size, void *value, signed long value_size)
+{
+   signed long got = 0;
+   if (key_size != 20)
+      return 0;
+   pthread_mutex_lock(&x1sc.lock);
+   struct x1sc_entry *e = x1sc.fd >= 0 ? x1sc_find(key) : NULL;
+   if (e && (signed long)e->size <= value_size) {
+      uint8_t *buf = malloc(sizeof(struct x1sc_rec) + e->size);
+      if (buf && pread(x1sc.fd, buf, sizeof(struct x1sc_rec) + e->size, (off_t)e->off) ==
+                    (ssize_t)(sizeof(struct x1sc_rec) + e->size)) {
+         struct x1sc_rec *r = (struct x1sc_rec *)buf;
+         if (r->magic == 0x31435358 && r->size == e->size && memcmp(r->key, key, 20) == 0 &&
+             r->sum == x1sc_sum(buf + sizeof(*r), e->size)) {
+            memcpy(value, buf + sizeof(*r), e->size);
+            got = e->size;
+         }
+      }
+      free(buf);
+   }
+   if (got) {
+      if (x1sc.hits++ < 60)
+         fprintf(stderr, "x1s-ul: shader cache: hit, %ld bytes\n", got);
+   } else if (e == NULL) {
+      x1sc.misses++;
+   }
+   pthread_mutex_unlock(&x1sc.lock);
+   return got;
+}
+
+static void
+x1sc_attach(struct pipe_screen *screen)
+{
+   const char *e = getenv("RWA_SHADER_CACHE");
+   if ((e && !strcmp(e, "0")) || !screen->get_disk_shader_cache)
+      return;
+   struct disk_cache *dc = screen->get_disk_shader_cache(screen);
+   if (!dc) {
+      fprintf(stderr, "x1s-ul: shader cache: the driver made no cache\n");
+      return;
+   }
+   const char *prog = getprogname();
+   x1sc.writer = prog && strcmp(prog, "backboardd") == 0;
+   x1sc.fd = open(X1SC_DEV, x1sc.writer ? O_RDWR : O_RDONLY);
+   if (x1sc.fd < 0) {
+      fprintf(stderr, "x1s-ul: shader cache: %s: %s\n", X1SC_DEV, strerror(errno));
+      return;
+   }
+   char id[64];
+   x1sc_uuid(id, sizeof(id));
+   bool fresh = pread(x1sc.fd, &x1sc.head, sizeof(x1sc.head), 0) != (ssize_t)sizeof(x1sc.head) ||
+                memcmp(x1sc.head.magic, "X1SSHC01", 8) != 0 || strncmp(x1sc.head.id, id, sizeof(id)) != 0 ||
+                x1sc.head.end < X1SC_BLOCK || x1sc.head.end > X1SC_SIZE;
+   if (fresh) {
+      if (!x1sc.writer) {
+         close(x1sc.fd);
+         x1sc.fd = -1;
+         return;
+      }
+      memset(&x1sc.head, 0, sizeof(x1sc.head));
+      memcpy(x1sc.head.magic, "X1SSHC01", 8);
+      snprintf(x1sc.head.id, sizeof(x1sc.head.id), "%s", id);
+      x1sc.head.end = X1SC_BLOCK;
+      if (!x1sc_write_head()) {
+         fprintf(stderr, "x1s-ul: shader cache: header write failed: %s\n", strerror(errno));
+         close(x1sc.fd);
+         x1sc.fd = -1;
+         return;
+      }
+      fprintf(stderr, "x1s-ul: shader cache: new store for build %s\n", id);
+   } else {
+      uint64_t off = X1SC_BLOCK;
+      while (off < x1sc.head.end) {
+         struct x1sc_rec r;
+         if (pread(x1sc.fd, &r, sizeof(r), (off_t)off) != (ssize_t)sizeof(r) || r.magic != 0x31435358)
+            break;
+         x1sc_add(r.key, r.size, off);
+         off += x1sc_round(sizeof(r) + r.size);
+      }
+      if (off < x1sc.head.end && x1sc.writer) {
+         x1sc.head.end = off;   /* a record cut short by a restart: written over next */
+         x1sc.head.count = x1sc.n;
+      }
+      fprintf(stderr, "x1s-ul: shader cache: %u entries, %llu KB, %s (%s)\n", x1sc.n,
+              (unsigned long long)(x1sc.head.end >> 10), x1sc.writer ? "writing" : "reading", prog ? prog : "?");
+   }
+   disk_cache_set_callbacks(dc, x1sc_put, x1sc_get);
+}
+
 struct rwa_device *
 rwa_device_open(char *why, size_t why_size)
 {
@@ -1121,6 +1378,7 @@ rwa_device_open(char *why, size_t why_size)
          options_parsed = true;
       }
 
+      setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);   /* x1s: no directory; x1sc_attach gives it callbacks */
       device->screen = panfrost_drm_screen_create(fd, &config);
       if (!device->screen) {
          say(why, why_size, "the kernel's panfrost device opened but panfrost made no screen "
@@ -1159,6 +1417,7 @@ rwa_device_open(char *why, size_t why_size)
     * while that is true.
     */
    device->pipe = device->screen->context_create(device->screen, NULL, 0);
+   x1sc_attach(device->screen);
    if (!device->pipe) {
       say(why, why_size, "%s gave no context, so nothing can be dispatched on it",
           device->screen->get_name(device->screen));

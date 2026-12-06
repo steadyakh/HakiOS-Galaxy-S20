@@ -93,6 +93,8 @@ jobs:
           set -o pipefail
           # iOS 27's processes are arm64e (their PAC lowered on disk); a library they load must say arm64e too
           sed -i "s/'-arch', 'arm64'/'-arch', 'arm64e'/g" tools/mk-mesa.sh
+          # 6 Dec: Mesa's shader cache on, for the blob callbacks of tools/mesa/x1s-shader-cache.patch (air_metal.c x1sc_*)
+          sed -i 's/-Dshader-cache=disabled/-Dshader-cache=enabled/' tools/mk-mesa.sh && grep -c 'shader-cache=enabled' tools/mk-mesa.sh
           grep -c "'-arch', 'arm64e'" tools/mk-mesa.sh
           DRIVERS=softpipe,panfrost tools/mk-mesa.sh 2>&1 | tee logs/mesa-build.log | tail -n 30
       - name: E1 Metal library and plug-in (AIR=1, source only on GitHub)
