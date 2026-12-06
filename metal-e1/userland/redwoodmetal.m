@@ -3453,6 +3453,19 @@ static char x1s_heap_charge_key;
 				    [descriptor label] ? [[descriptor label] UTF8String] : "no label", why);
 			}
 		}
+		/* x1s 6 Dec (t269, t271): CoreAnimation aborts the window server when a pipeline it asked for is
+		 * refused (create_pipeline_state, for the variable blur's PBGRAXm_TvrcA2Xhf_Isrc). Its pipelines are
+		 * made anyway with nothing behind them: their draws are left out of the frame and the rest goes on. */
+		NSString *x1s_label = [descriptor label];
+		if (x1s_label != nil && [x1s_label hasPrefix:@"com.apple.coreanimation"]) {
+			struct rwa_render_info none = { 0 };
+			RedwoodMetalRenderPipeline *empty = [[RedwoodMetalRenderPipeline alloc]
+			    initWithRedwoodDevice:self render:NULL info:&none descriptor:descriptor];
+			if (empty != nil) {
+				fprintf(stderr, "x1s-ul: PSO %s made empty: its draws are skipped\n", [x1s_label UTF8String]);
+				return empty;
+			}
+		}
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	/* and what the library made of it, in GALLIUM's bits: for any mask but All, None,
@@ -6906,6 +6919,9 @@ done:
 		return NO;
 	}
 
+	if ([work->render render] == NULL) {
+		return YES;     /* x1s: a CoreAnimation pipeline that could not be made: its draw is left out */
+	}
 	t_gallium = rw_now_ns();
 	int draw_rc = mesa.render_draw([work->render render], &draw, why, size);
 	uint64_t gallium_ns = rw_now_ns() - t_gallium;
