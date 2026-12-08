@@ -1,0 +1,111 @@
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -522,9 +522,13 @@
+ static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" left in place */
+
+ static void
+-dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
++dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data,
++    int skip_artwork_scale)
+ {
+ 	for (uint32_t i = 0; i < count; i++) {
++		if (skip_artwork_scale && str_eq(props[i].name, "artwork-scale-factor")) {
++			continue;
++		}
+ 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
+ 			dt_prop(w, props[i].name, "sRGB", 5);
+ 			continue;
+@@ -3745,6 +3749,10 @@
+
+ 	/* --- device tree ---------------------------------------------------- */
+ 	const struct platform *plat = PLAT;
++	/* Match the effective command line the kernel will see, not an argument lost to truncation. */
++	char fbscale[16];
++	cmdline_value(ba->commandLine, "fbscale=", fbscale, sizeof(fbscale));
++	int x1s_2x = plat == &platform_x1s && str_eq(fbscale, "2");
+ 	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .end = (uint8_t *)(dt_pa + dt_max), .depth = 0 };
+ 	uint64_t cntfrq = timer_hz();
+ 	uint64_t ranges[3] = { 0, plat->io_base, plat->io_size };
+@@ -3761,7 +3769,7 @@
+ 	 * its device up by these, and its files -- the dyld shared cache to begin with -- are
+ 	 * those of that phone. XNU itself does not care; the hardware is described further down.
+ 	 */
+-	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
++	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data, 0);
+ 	dt_prop_str(&w, "platform-name", "t8015");
+ 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
+ 	dt_prop_padded(&w, "serial-number", "RDW00POCOX5P", 32);
+@@ -3777,8 +3785,8 @@
+ 	dt_prop_u64(&w, "dram-base", phys_base);
+ 	dt_prop_u64(&w, "dram-size", win_size);
+ 	dt_prop_u32(&w, "debug-enabled", 1);
+-	/* what MobileGestalt answers "main screen scale" from: 3 device pixels per point */
+-	dt_prop_u32(&w, "display-scale", 3);
++	/* Seed the answer before IOKit match or the first MobileGestalt query. */
++	dt_prop_u32(&w, "display-scale", x1s_2x ? 2 : 3);
+ 	dt_prop_u32(&w, "display-rotation", 0);
+ 	/* how the kernel is to ask the firmware for more cores (PSCI) */
+ 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+@@ -3871,7 +3879,13 @@
+
+ 	/* the product: screen class, artwork scale, name ... as on the real phone */
+ 	dt_begin(&w, "product");
+-	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data);
++	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]),
++	    identity_product_data, x1s_2x);
++	if (x1s_2x) {
++		/* Replace the donor's artwork factor; don't emit two properties with the same name. */
++		dt_prop_u32(&w, "artwork-scale-factor", 2);
++		print("x1s display-scale: DT display-scale=2 artwork-scale-factor=2\n");
++	}
+ 	/*
+ 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
+ 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
+@@ -3879,7 +3893,7 @@
+ 	 * that the iPhone X does not have, and nothing vibrates.
+ 	 */
+ 	dt_begin(&w, "haptics");
+-	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data);
++	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data, 0);
+ 	dt_end(&w);
+ 	/*
+ 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
+diff --git a/userland/src/init.c b/userland/src/init.c
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -1083,6 +1083,26 @@
+ 	}
+ }
+
++static void
++reset_mobilegestalt_for_fbscale(void)
++{
++	const char *scale = boot_arg("fbscale");
++	static const char cache[] = "/private/var/containers/Shared/SystemGroup/"
++	    "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
++
++	if (scale == NULL || strcmp(scale, "2") != 0) {
++		return;
++	}
++	/* On a kept /var, old answers can outlive the boot arguments and device tree. */
++	if (unlink(cache) == 0) {
++		printf("fbscale=2: MobileGestalt cache removed before launchd\n");
++	} else if (errno == 2 /* ENOENT */) {
++		printf("fbscale=2: MobileGestalt cache absent before launchd\n");
++	} else {
++		printf("fbscale=2: MobileGestalt cache removal failed: %s\n", strerror(errno));
++	}
++}
++
+ /*
+  * What the last boot left in /private/var, back out of the phone's flash (var_store=1): the
+  * memory filesystem is empty at every boot, so everything Darwin writes -- the home screen's layout,
+@@ -1561,6 +1581,7 @@
+ 	show_system();
+ 	mount_writable();
+ 	restore_var();
++	reset_mobilegestalt_for_fbscale();
+ 	test_files();
+ 	test_writable();
+ 	test_memory();
