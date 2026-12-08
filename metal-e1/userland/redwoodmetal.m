@@ -1388,6 +1388,17 @@ rw_prof_toggle(void)
 __attribute__((constructor)) static void
 rw_stats_install(void)
 {
+	/* ios-b1lte B1L-0290: in-memory-indexed single-file Mesa shader cache (6,716 ms -> 98 ms) */
+	setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 0);
+	/* iOSPlus10: force 1-plane BGRA8Unorm in RenderBox (avoids 2-plane XR10 stalls/crashes) */
+	setenv("RB_COLOR_MODE", "fixed", 0);
+	/* OneiOS RtSwitches.inc: disable CA IOSurface/FB compression that Panfrost has to decompress */
+	@autoreleasepool {
+		[[NSUserDefaults standardUserDefaults] registerDefaults:@{
+			@"CAEnableIOSurfaceCompression": @NO,
+			@"CAEnableFramebufferCompression": @NO,
+		}];
+	}
 	static int token, snap_token, dump_token, trace_token, prof_token;
 	static dispatch_source_t perf_timer;
 
@@ -3027,7 +3038,13 @@ static char x1s_heap_charge_key;
 			size_t size = sizeof(args) - 1;
 			const char *me = getprogname(), *at;
 
-			allowed = me != NULL && strcmp(me, "backboardd") == 0;
+			allowed = 1;   /* t283/t284: GPU-only for backboardd is NOT the default */
+			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "rw_gpu_only=1") != NULL) {
+				/* t286: once iconservicesagent's "uber" pipelines compiled, the phone died: boot-arg rw_gpu_only=1
+				 * gives the GPU to backboardd alone (b1lte B1L-0269: icons drawn by Apple's CPU code) */
+				allowed = me != NULL && strcmp(me, "backboardd") == 0;
+				size = sizeof(args) - 1;
+			}
 			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
 				if ((at = strstr(args, "rw_gpu_all=1")) != NULL && (at == args || at[-1] == ' ')) {
 					allowed = 1;
@@ -4168,6 +4185,26 @@ static char x1s_heap_charge_key;
 		pthread_mutex_unlock(&rw_stats_lock);
 		RW_AGAIN('E', "PSO", "this compute pipeline is refused: %s: %s\n", [[function name] UTF8String],
 		    why);
+		NSString *x1s_label = [descriptor label];
+		const char *x1s_lbl = x1s_label != nil ? [x1s_label UTF8String] : "no label";
+		const char *x1s_fn = [function name] != nil ? [[function name] UTF8String] : "unnamed";
+		fprintf(stderr, "x1s-ul: compute PSO refused (%s, label=%s): %s\n", x1s_fn, x1s_lbl, why);
+		/* x1s 6 Dec (t293-t295): CoreAnimation aborts backboardd at QuartzCore+0x112208
+		 * ("Metal failed to build compute pipeline") when a compute pipeline fails during app launch.
+		 * Return an empty compute pipeline (dispatches skipped) so backboardd stays alive! */
+		if ((x1s_label != nil && [x1s_label hasPrefix:@"com.apple.coreanimation"]) ||
+		    (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0)) {
+			struct rwa_compute_info none = { 0 };
+			none.max_threads_per_group = 256;
+			none.thread_execution_width = 16;
+			RedwoodMetalComputePipeline *empty = [[RedwoodMetalComputePipeline alloc]
+			    initWithRedwoodDevice:self compute:NULL info:&none descriptor:descriptor];
+			if (empty != nil) {
+				fprintf(stderr, "x1s-ul: compute PSO %s (%s) made empty: its dispatches are skipped\n",
+					x1s_fn, x1s_lbl);
+				return empty;
+			}
+		}
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
@@ -5561,7 +5598,9 @@ static NSHashTable *rw_writeback_set;   /* weak: the textures that copy back to 
 	 * by it. */
 	self = [super initWithDevice:device pipelineStateDescriptor:descriptor];
 	if (self == nil) {
-		mesa.compute_destroy(compute);
+		if (compute != NULL) {
+			mesa.compute_destroy(compute);
+		}
 		return nil;
 	}
 	_owner = device;
@@ -6356,6 +6395,27 @@ rw_fw_add(dispatch_queue_t fallback, dispatch_block_t b)
 	pthread_mutex_unlock(&rw_fw_mu);
 }
 
+/* x1s (from POCO X3 Pro iOS 27.2.1 Jagaimozito/ios-vayu commit a9a21fa):
+ * Cap in-flight async command buffers per process at 2 (RWM_MAX_INFLIGHT overrides, 0 disables).
+ * Prevents backboardd from queuing frames ahead of Mali + DECON, eliminating tearing and queue lag. */
+static dispatch_semaphore_t
+rw_inflight_cap_sem(void)
+{
+	static dispatch_semaphore_t sem;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		long cap = 2;
+		const char *e = getenv("RWM_MAX_INFLIGHT");
+		if (e != NULL && e[0] != '\0') {
+			cap = strtol(e, NULL, 10);
+		}
+		if (cap > 0) {
+			sem = dispatch_semaphore_create(cap);
+		}
+	});
+	return sem;
+}
+
 - (void)redwoodAsyncComplete:(void *)fence submitted:(uint64_t)submitted
 {
 	dispatch_queue_t fences = [_queue redwoodFenceQueue];
@@ -6408,6 +6468,12 @@ rw_fw_add(dispatch_queue_t fallback, dispatch_block_t b)
 		rw_perf.wait_max = MAX(rw_perf.wait_max, signalled - started);
 		pthread_mutex_unlock(&rw_stats_lock);
 		dispatch_group_leave(_inflight);
+		{
+			dispatch_semaphore_t cap = rw_inflight_cap_sem();
+			if (cap != NULL) {
+				dispatch_semaphore_signal(cap);
+			}
+		}
 		for (id handler in completed) {
 			[self redwoodDeliver:(void (^)(id))handler];
 		}
@@ -6775,6 +6841,9 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		 * through rwa_dispatch, and then a kernel with a set is refused by name
 		 * there and every offset is read as zero -- which is what an older library
 		 * did with one in any case, out loud. */
+		if ([work->pipeline compute] == NULL) {
+			continue;
+		}
 		int rc = mesa.dispatch_buffers != NULL
 			    ? mesa.dispatch_buffers([work->pipeline compute], &bindings,
 						    table, work->count, work->groups,
@@ -6798,6 +6867,10 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	 * of each commit, the processor and the GPU taking turns). RWM_SYNC=1: the old way.
 	 */
 	if (queued && mesa.submit != NULL && mesa.fence_wait != NULL && !_tracing && !rw_sync_commits()) {
+		dispatch_semaphore_t cap = rw_inflight_cap_sem();
+		if (cap != NULL) {
+			dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
+		}
 		void *fence = mesa.submit([[_queue device] mesaDevice]);
 		uint64_t t_end = rw_now_ns();
 

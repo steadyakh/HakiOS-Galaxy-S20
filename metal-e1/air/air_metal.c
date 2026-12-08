@@ -37,12 +37,14 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_air.h"
+#include "nir_serialize.h"
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/blend.h"
+#include "util/blob.h"
 #include "target-helpers/inline_sw_helper.h"
 #include "null/null_sw_winsys.h"
 #if defined(GALLIUM_FREEDRENO) || defined(GALLIUM_PANFROST)
@@ -129,9 +131,20 @@ rwa_unlock(int *guard)
  */
 #define RWA_MAX_TEXTURES 16
 
+struct rwa_finalized_fragment {
+   struct blob input;
+   nir_shader *output;
+};
+
 struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
+
+   /* The compositor creates some large glass stages more than once. Cache
+    * their Gallium-ready IR on this device, before the driver consumes it.
+    */
+   struct rwa_finalized_fragment finalized_fragments[4];
+   unsigned next_finalized_fragment;
 
    /* NIR's options for this screen, asked once: the translator needs them to know what
     * the consumer can be handed (what it may leave for the backend to lower).
@@ -1474,6 +1487,11 @@ rwa_device_close(struct rwa_device *device)
    RWA_GUARD();
    if (!device)
       return;
+   for (unsigned i = 0; i < ARRAY_SIZE(device->finalized_fragments); i++) {
+      struct rwa_finalized_fragment *entry = &device->finalized_fragments[i];
+      blob_finish(&entry->input);
+      ralloc_free(entry->output);
+   }
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    for (unsigned i = 0; i < device->placeholders; i++) {
@@ -7097,6 +7115,54 @@ make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shad
                   const unsigned *color_format, unsigned color_count, bool no_depth,
                   unsigned *ubo_extent, char *why, size_t why_size);
 
+static nir_shader *
+finalize_fragment_cached(struct rwa_device *device, nir_shader *nir)
+{
+   struct blob input;
+   blob_init(&input);
+   nir_serialize(&input, nir, false);
+   if (input.out_of_memory || input.size > (4u << 20)) {
+      fprintf(stderr, "x1s-ul: fragment cache bypass (%zu bytes, OOM %d)\n",
+              input.size, input.out_of_memory);
+      blob_finish(&input);
+      finalize_for_gallium(nir, device->screen);
+      return nir;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(device->finalized_fragments); i++) {
+      const struct rwa_finalized_fragment *entry = &device->finalized_fragments[i];
+      if (entry->output && entry->input.size == input.size &&
+          memcmp(entry->input.data, input.data, input.size) == 0) {
+         nir_shader *hit = nir_shader_clone(NULL, entry->output);
+         blob_finish(&input);
+         if (!hit) {
+            finalize_for_gallium(nir, device->screen);
+            return nir;
+         }
+         ralloc_free(nir);
+         fprintf(stderr, "x1s-ul: reused finalized fragment shader\n");
+         return hit;
+      }
+   }
+
+   finalize_for_gallium(nir, device->screen);
+   nir_shader *copy = nir_shader_clone(NULL, nir);
+   if (!copy) {
+      blob_finish(&input);
+      return nir;
+   }
+   fprintf(stderr, "x1s-ul: fragment cache miss (%zu bytes)\n", input.size);
+   struct rwa_finalized_fragment *entry =
+      &device->finalized_fragments[device->next_finalized_fragment];
+   blob_finish(&entry->input);
+   ralloc_free(entry->output);
+   entry->input = input;
+   entry->output = copy;
+   device->next_finalized_fragment = (device->next_finalized_fragment + 1) %
+                                     ARRAY_SIZE(device->finalized_fragments);
+   return nir;
+}
+
 static void *
 make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color_format,
                unsigned color_count, bool no_depth, unsigned *ubo_extent, char *why, size_t why_size)
@@ -7120,7 +7186,11 @@ make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shad
    if (clone->info.stage == MESA_SHADER_FRAGMENT && no_depth)
       drop_depth_outputs(clone);
    uint64_t x1s_t0 = x1s_ms_now();
-   finalize_for_gallium(clone, device->screen);
+   if (!device->software && pipe == device->pipe &&
+       clone->info.stage == MESA_SHADER_FRAGMENT && x1s_count_instrs(clone, NULL) >= 15000)
+      clone = finalize_fragment_cached(device, clone);
+   else
+      finalize_for_gallium(clone, device->screen);
    uint64_t x1s_t1 = x1s_ms_now();
    /* RWA_PRINT_NIR=1: every stage as it is handed to the driver, on stderr */
    if (getenv("RWA_PRINT_NIR"))
@@ -8636,6 +8706,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!render->fs_cso)
          return -1;
    }
+   if (!render->fs_cso)
+      return 0;
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
     * state's, and a fragment shader writing a colour a different format would read back

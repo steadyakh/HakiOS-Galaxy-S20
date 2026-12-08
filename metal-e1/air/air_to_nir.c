@@ -3417,6 +3417,74 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *re
    return true;
 }
 
+/*
+ * x1s (6 Dec 2026, after ios-b1lte B1L-0227): a phi of a STRUCT or an ARRAY. A struct is a tree of values here and
+ * never one NIR value, so it gets one register per number inside it (depth first, member 0's numbers first); the
+ * tree is rebuilt from the registers where the phi is, and each predecessor stores its operand's numbers. iOS 27's
+ * icon and widget shaders (iconservicesagent's and WidgetRenderer's "uber") have them: refused, the icons were grey.
+ */
+#define X1S_PHI_LEAVES 64
+struct x1s_agg_phi {
+   unsigned n;
+   nir_def *regs[X1S_PHI_LEAVES];
+};
+
+static bool
+x1s_type_leaves(struct air_ctx *c, const struct air_type *t, const struct air_type **out, unsigned *n)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)MIN2(t->count, UINT_MAX);
+      for (unsigned i = 0; i < count; i++)
+         if (!x1s_type_leaves(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, out, n))
+            return false;
+      return true;
+   }
+   if (t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_INT && !air_type_is_float(t))
+      return false;   /* a pointer (or a type of no size) inside: no register carries it */
+   if (*n >= X1S_PHI_LEAVES)
+      return false;
+   out[(*n)++] = t;
+   return true;
+}
+
+static bool
+x1s_val_leaves(struct air_ctx *c, const struct air_type *t, struct air_val *v, nir_def **out, unsigned *n)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      if (v && v->kind != AIR_VAL_AGG)
+         return air_error(c, "instruction: a phi of an aggregate given something else over an edge");
+      unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)MIN2(t->count, UINT_MAX);
+      for (unsigned i = 0; i < count; i++)
+         if (!x1s_val_leaves(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
+                             v && i < v->num_elems ? v->elems[i] : NULL, out, n))
+            return false;
+      return true;
+   }
+   if (*n >= X1S_PHI_LEAVES)
+      return air_error(c, "instruction: a phi of an aggregate of more than %u numbers", X1S_PHI_LEAVES);
+   if (!v || v->kind == AIR_VAL_NONE)
+      out[(*n)++] = nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t));
+   else if (v->kind == AIR_VAL_SSA)
+      out[(*n)++] = v->def;
+   else
+      return air_error(c, "instruction: a phi of an aggregate holding a pointer over an edge");
+   return true;
+}
+
+static struct air_val *
+x1s_val_from_leaves(struct air_ctx *c, const struct air_type *t, nir_def **in, unsigned *n)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)MIN2(t->count, UINT_MAX);
+      struct air_val *agg = air_val_agg(c, count);
+      for (unsigned i = 0; i < count; i++)
+         if (!(agg->elems[i] = x1s_val_from_leaves(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, in, n)))
+            return NULL;
+      return agg;
+   }
+   return air_val_ssa(c, in[(*n)++]);
+}
+
 static bool
 translate_body(struct air_ctx *c)
 {
@@ -3446,10 +3514,20 @@ translate_body(struct air_ctx *c)
           * not what is wrong with it.
           */
          if (in->base.type->kind == AIR_TYPE_STRUCT ||
-             in->base.type->kind == AIR_TYPE_ARRAY)
-            return air_error(c, "instruction: a phi of %s, which NIR has no register for",
-                             in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
-                                                                    : "an array");
+             in->base.type->kind == AIR_TYPE_ARRAY) {
+            const struct air_type *lt[X1S_PHI_LEAVES];
+            unsigned nleaves = 0;
+            if (!x1s_type_leaves(c, in->base.type, lt, &nleaves))
+               return air_error(c, "instruction: a phi of %s holding a pointer or more than %u numbers",
+                                in->base.type->kind == AIR_TYPE_STRUCT ? "a struct" : "an array",
+                                X1S_PHI_LEAVES);
+            struct x1s_agg_phi *ap = rzalloc(c->mem_ctx, struct x1s_agg_phi);
+            ap->n = nleaves;
+            for (unsigned k = 0; k < nleaves; k++)
+               ap->regs[k] = nir_decl_reg(&entry, air_nir_components(lt[k]), air_nir_bit_size(c, lt[k]), 0);
+            _mesa_hash_table_insert(c->phi_regs, in, ap);
+            continue;
+         }
          nir_def *reg = nir_decl_reg(&entry, air_nir_components(in->base.type),
                                      air_nir_bit_size(c, in->base.type), 0);
          _mesa_hash_table_insert(c->phi_regs, in, reg);
@@ -3484,6 +3562,18 @@ translate_body(struct air_ctx *c)
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
+         if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+            const struct x1s_agg_phi *ap = e->data;
+            nir_def *defs[X1S_PHI_LEAVES];
+            unsigned at = 0;
+            for (unsigned k = 0; k < ap->n; k++)
+               defs[k] = nir_load_reg(&c->b, ap->regs[k]);
+            struct air_val *tree = x1s_val_from_leaves(c, in->base.type, defs, &at);
+            if (!tree)
+               return false;
+            air_set(c, &in->base, tree);
+            continue;
+         }
          air_set(c, &in->base,
                  air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }
@@ -3609,6 +3699,20 @@ translate_body(struct air_ctx *c)
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
+            if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+               const struct x1s_agg_phi *ap = re->data;
+               nir_def *defs[X1S_PHI_LEAVES];
+               unsigned got = 0;
+               if (!x1s_val_leaves(c, in->base.type, air_get(c, in->operands[k]), defs, &got))
+                  return false;
+               if (got != ap->n)
+                  return air_error(c, "instruction: a phi of an aggregate with %u numbers over an edge "
+                                      "and %u in the phi", got, ap->n);
+               for (unsigned q = 0; q < got; q++)
+                  nir_store_reg(&c->b, defs[q], ap->regs[q]);
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             nir_def *val = air_get_ssa(c, in->operands[k]);
             if (!val)
                return false;
