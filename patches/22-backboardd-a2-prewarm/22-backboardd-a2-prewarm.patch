@@ -1,0 +1,33 @@
+diff --git a/userland/mkjobs.py b/userland/mkjobs.py
+--- a/userland/mkjobs.py
++++ b/userland/mkjobs.py
+@@ -240,6 +240,10 @@
+ args = [a for a in args if a != '--rest']
+ src_root, dest, labels = args[0], args[1], args[2:]
+ oslog = os.environ.get('OSLOG', '').split()
++prewarm_a2 = os.environ.get('RWA_PREWARM_A2') == '1'
++backboardd_label = 'com.apple.backboardd'
++if prewarm_a2 and backboardd_label not in labels:
++    sys.exit('RWA_PREWARM_A2=1 requires com.apple.backboardd in JOBS')
+ src = f'{src_root}/System/Library/LaunchDaemons'
+ # A program in a cryptex -- on a device a volume of its own, grafted at /System/Cryptexes/NAME (eight of
+ # Safari's daemons are in the App cryptex) -- is looked for where unpack.sh unpacked that cryptex, beside
+@@ -276,9 +280,17 @@
+     job.pop('_LimitLoadToDeviceTree', None)
+     if 'all' in oslog or label in oslog:
+         job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
++    program = job.get('Program') or job['ProgramArguments'][0]
++    if prewarm_a2 and label == backboardd_label:
++        if job.get('Label') != backboardd_label or os.path.basename(program) != 'backboardd':
++            sys.exit('Refusing RWA_PREWARM_A2: launch job is not backboardd')
++        env = job.setdefault('EnvironmentVariables', {})
++        if any(env.get(key) not in (None, '0') for key in ('RWA_EAGER', 'RWA_ASYNC_MIN')):
++            sys.exit('RWA_PREWARM_A2 requires RWA_EAGER and RWA_ASYNC_MIN off for backboardd')
++        env['RWA_PREWARM_A2'] = '1'
++        print(f'  job {label}: RWA_PREWARM_A2=1 (job environment only)')
+     with open(f'{dest}/{label}.plist', 'wb') as f:
+         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+-    program = job.get('Program') or job['ProgramArguments'][0]
+     missing = '' if present(program) else ('   (NOT on the Darwin volume!)' if root_volume
+                                            else '   (NOT in the system image!)')
+     print(f'  job {label}: {program}{missing}')

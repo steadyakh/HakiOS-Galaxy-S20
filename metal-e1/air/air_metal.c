@@ -65,6 +65,7 @@
 #endif
 #include "util/format/u_format.h"
 #include "util/half_float.h"
+#include "util/mesa-sha1.h"
 #include "util/u_atomic.h"
 #include "util/u_inlines.h"
 #include "util/u_sampler.h"
@@ -145,6 +146,12 @@ struct rwa_device {
     */
    struct rwa_finalized_fragment finalized_fragments[4];
    unsigned next_finalized_fragment;
+
+   /* Before the first render draw, allow a bounded search for the Test 354
+    * fragment in CoreAnimation's startup pipeline warmup. Guarded by RWA_GUARD. */
+   unsigned a2_prewarm_checks;
+   bool a2_prewarm_attempted;
+   bool render_draw_started;
 
    /* NIR's options for this screen, asked once: the translator needs them to know what
     * the consumer can be handed (what it may leave for the backend to lower).
@@ -6665,6 +6672,7 @@ struct rwa_render {
    /* x1s, CPU mode: the fragment stage's driver compile (16-26 s on softpipe for CoreAnimation's ubershader,
     * which it makes for every pixel format at start) waits for the first draw that uses the pipeline */
    nir_shader *lazy_fs;
+   bool a2_prewarmed; /* log when this precreated state is first submitted */
    unsigned lazy_color_format[8];
    unsigned lazy_color_count;
    bool lazy_no_depth;
@@ -7113,7 +7121,7 @@ ubo_read_extents(nir_shader *nir, unsigned ext[PIPE_MAX_CONSTANT_BUFFERS])
 static void *
 make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shader *nir,
                   const unsigned *color_format, unsigned color_count, bool no_depth,
-                  unsigned *ubo_extent, char *why, size_t why_size);
+                  unsigned *ubo_extent, bool prewarm_a2, char *why, size_t why_size);
 
 static nir_shader *
 finalize_fragment_cached(struct rwa_device *device, nir_shader *nir)
@@ -7168,13 +7176,13 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
                unsigned color_count, bool no_depth, unsigned *ubo_extent, char *why, size_t why_size)
 {
    return make_stage_cso_on(device, device->pipe, nir, color_format, color_count, no_depth,
-                            ubo_extent, why, why_size);
+                            ubo_extent, false, why, why_size);
 }
 
 static void *
 make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shader *nir,
                   const unsigned *color_format, unsigned color_count, bool no_depth,
-                  unsigned *ubo_extent, char *why, size_t why_size)
+                  unsigned *ubo_extent, bool prewarm_a2, char *why, size_t why_size)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    if (!clone) {
@@ -7205,6 +7213,36 @@ make_stage_cso_on(struct rwa_device *device, struct pipe_context *pipe, nir_shad
    nir_shader_gather_info(clone, nir_shader_get_entrypoint(clone));
    if (ubo_extent)
       ubo_read_extents(clone, ubo_extent);
+
+   if (prewarm_a2) {
+      /* Match Panfrost's panfrost_alloc_shader: hash stripped, finalized NIR
+       * after gather_info, before Panfrost's own preprocessing. Its default
+       * FS variant is zero unless it has to lower legacy gl_FragColor. Compare
+       * the NIR hash, not the disk key (which includes a build UUID). */
+      struct blob serialized;
+      uint8_t digest[20];
+      char hex[41];
+      blob_init(&serialized);
+      nir_serialize(&serialized, clone, true);
+      if (serialized.out_of_memory) {
+         blob_finish(&serialized);
+         ralloc_free(clone);
+         fprintf(stderr, "RWA PREWARM A2Xghfc skipped: NIR serialization failed\n");
+         return NULL;
+      }
+      _mesa_sha1_compute(serialized.data, serialized.size, digest);
+      blob_finish(&serialized);
+      _mesa_sha1_format(hex, digest);
+      if (strcmp(hex, "1f4d2a9ea908b2bd6fd59c8ba0a313d5507e5922") ||
+          (clone->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))) {
+         fprintf(stderr, "RWA PREWARM A2Xghfc skipped: default variant mismatch nir=%s\n",
+                 hex);
+         ralloc_free(clone);
+         return NULL;
+      }
+      device->a2_prewarm_attempted = true;
+      fprintf(stderr, "RWA PREWARM A2Xghfc matched nir=%s; creating startup FS state\n", hex);
+   }
 
    /* counted now: the driver owns (and frees) the shader once it has it */
    unsigned x1s_ssa = x1s_count_instrs(clone, NULL);
@@ -8436,6 +8474,35 @@ rwa_render_create(struct rwa_device *device,
       goto fail;
    }
 
+#if defined(GALLIUM_PANFROST) && !defined(GALLIUM_FREEDRENO)
+   /* Only the measured backboardd stage, during startup pipeline creation.
+    * Do not turn on the old second-context worker, or compile all warmup
+    * pipelines. Four checks bound the IR work if an OS update moves the hash;
+    * at most one backend compile can be moved to startup per device. */
+   if (render->lazy_fs && !device->software && !device->render_draw_started &&
+       !device->a2_prewarm_attempted && device->a2_prewarm_checks < 4 &&
+       strcmp(fn, "A2Xghfc") == 0 &&
+       debug_get_bool_option("RWA_PREWARM_A2", false)) {
+      const char *prog = getprogname();
+      if (prog && strcmp(prog, "backboardd") == 0) {
+         char prewarm_why[256] = "";
+         const uint64_t t0 = x1s_ms_now();
+         device->a2_prewarm_checks++;
+         render->fs_cso = make_stage_cso_on(device, device->pipe, render->lazy_fs,
+                                            render->lazy_color_format, render->lazy_color_count,
+                                            render->lazy_no_depth, render->fs_ubo_extent,
+                                            true, prewarm_why, sizeof(prewarm_why));
+         if (render->fs_cso) {
+            render->a2_prewarmed = true;
+            fprintf(stderr, "RWA PREWARM A2Xghfc startup FS ready in %llu ms\n",
+                    (unsigned long long)(x1s_ms_now() - t0));
+         } else if (prewarm_why[0]) {
+            fprintf(stderr, "RWA PREWARM A2Xghfc failed; leaving it lazy: %s\n", prewarm_why);
+         }
+      }
+   }
+#endif
+
    if (info)
       *info = out;
    return render;
@@ -8485,7 +8552,7 @@ rwa_bg_compile(void *arg)
    uint64_t t0 = x1s_ms_now();
    if (rwa_bg_pipe)
       cso = make_stage_cso_on(job->device, rwa_bg_pipe, job->nir, job->color_format, job->color_count,
-                              job->no_depth, job->ubo_extent, why, sizeof(why));
+                              job->no_depth, job->ubo_extent, false, why, sizeof(why));
    pthread_mutex_unlock(&rwa_bg_compile_lock);
    ralloc_free(job->nir);
    job->nir = NULL;
@@ -8676,6 +8743,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   device->render_draw_started = true; /* never start a prewarm past this point */
    if (!render->fs_cso && render->bg_job) {
       struct rwa_bg_job *job = render->bg_job;
       pthread_mutex_lock(&rwa_bg_job_lock);
@@ -9238,6 +9306,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          scissor.maxy = (uint16_t)MIN2(draw->scissor[1] + draw->scissor[3], h);
       }
       pipe->set_scissor_states(pipe, 0, 1, &scissor);
+      if (render->a2_prewarmed) {
+         render->a2_prewarmed = false;
+         fprintf(stderr, "RWA PREWARM A2Xghfc first draw using startup FS state\n");
+      }
       pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
    }
 
