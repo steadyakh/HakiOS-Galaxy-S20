@@ -1,0 +1,34 @@
+diff --git a/userland/mkjobs.py b/userland/mkjobs.py
+--- a/userland/mkjobs.py
++++ b/userland/mkjobs.py
+@@ -237,6 +237,10 @@
+ args = [a for a in args if a != '--rest']
+ src_root, dest, labels = args[0], args[1], args[2:]
+ oslog = os.environ.get('OSLOG', '').split()
++persist_shader_cache = os.environ.get('RWA_PERSIST_SHADER_CACHE') == '1'
++backboardd_label = 'com.apple.backboardd'
++if persist_shader_cache and backboardd_label not in labels:
++    sys.exit('RWA_PERSIST_SHADER_CACHE=1 requires com.apple.backboardd in JOBS')
+ src = f'{src_root}/System/Library/LaunchDaemons'
+ # A program in a cryptex -- on a device a volume of its own, grafted at /System/Cryptexes/NAME (eight of
+ # Safari's daemons are in the App cryptex) -- is looked for where unpack.sh unpacked that cryptex, beside
+@@ -273,9 +277,18 @@
+     job.pop('_LimitLoadToDeviceTree', None)
+     if 'all' in oslog or label in oslog:
+         job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
++    program = job.get('Program') or job['ProgramArguments'][0]
++    if persist_shader_cache and label == backboardd_label:
++        if job.get('Label') != backboardd_label or os.path.basename(program) != 'backboardd':
++            sys.exit('Refusing RWA_PERSIST_SHADER_CACHE: launch job is not backboardd')
++        env = job.setdefault('EnvironmentVariables', {})
++        if any(env.get(k) not in (None, '0') for k in ('RWA_PREWARM_A2', 'RWA_ASYNC_MIN', 'RWA_EAGER')):
++            sys.exit('Persistent cache test needs prewarm, async and eager switches off')
++        env['RWA_PERSIST_SHADER_CACHE'] = '1'
++        env['RWA_TRACE_A2_CACHE'] = '1'
++        print(f'  job {label}: RWA_PERSIST_SHADER_CACHE=1 RWA_TRACE_A2_CACHE=1')
+     with open(f'{dest}/{label}.plist', 'wb') as f:
+         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+-    program = job.get('Program') or job['ProgramArguments'][0]
+     missing = '' if present(program) else ('   (NOT on the Darwin volume!)' if root_volume
+                                            else '   (NOT in the system image!)')
+     print(f'  job {label}: {program}{missing}')
