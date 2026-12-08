@@ -1,0 +1,110 @@
+diff --git a/userland/src/init.c b/userland/src/init.c
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -1060,2 +1060,4 @@
+  */
++static int mg_writable;
++
+ static void
+@@ -1064,26 +1066,72 @@
+ 	static char buf[65536];
+-	const char *a = boot_arg("fbscale"), *sc = boot_arg("fb_scaler"), *mode = boot_arg("fb_mode");
+-	unsigned want = a != NULL ? (unsigned)(a[0] - '0') : (sc != NULL && sc[0] != '0' && mode != NULL &&
+-	    (mode[0] == '3' || mode[0] == '4') && mode[1] == 0) ? 2 : 3;
+-	static const unsigned char s3[16] = { 0xca, 0x01, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x40, 0x40, 0, 0, 0, 0 };
+-	static const unsigned char s2[16] = { 0x31, 0x01, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x00, 0x40, 0, 0, 0, 0 };
+-	const unsigned char *from = want == 2 ? s3 : s2, *to = want == 2 ? s2 : s3;
+-	ssize_t n = read_whole(MG_CACHE, buf, sizeof(buf));
++	static const unsigned char s3[16] = { 0xca, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x40, 0, 0, 0, 0 };
++	static const unsigned char s2[16] = { 0x31, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0 };
++	const unsigned char *from, *to;
++	const char *arg;
++	struct stat st;
++	ssize_t n, old_offset = -1;
++	unsigned want = 3, matches = 0;
+ 	int fd;
+ 
+-	if (n < 16 || (want != 2 && want != 3)) {
+-		return;
+-	}
+-	for (ssize_t i = 0; i + 16 <= n; i++) {
+-		if (memcmp(buf + i, from, 16) == 0) {
+-			fd = open(MG_CACHE, O_WRONLY, 0);
+-			if (fd >= 0) {
+-				lseek(fd, i, SEEK_SET);
+-				write(fd, to, 16);
+-				close(fd);
+-				printf("  MobileGestalt: screen scale %u (as the kernel draws)\n", want);
+-			}
++	if (!mg_writable) {
++		return;
++	}
++	/* boot_arg returns a shared static buffer. Consume each value before the next lookup. */
++	arg = boot_arg("fbscale");
++	if (arg != NULL) {
++		if (!strcmp(arg, "2")) {
++			want = 2;
++		} else if (strcmp(arg, "3")) {
+ 			return;
+ 		}
+-	}
++	} else {
++		arg = boot_arg("fb_scaler");
++		if (arg != NULL && arg[0] != '0') {
++			arg = boot_arg("fb_mode");
++			if (arg != NULL && (!strcmp(arg, "3") || !strcmp(arg, "4"))) {
++				want = 2;
++			}
++		}
++	}
++	if (stat(MG_CACHE, &st) != 0) {
++		if (errno == 2 /* ENOENT */) {
++			printf("  MobileGestalt: requested %ux, cache absent before launchd\n", want);
++		} else {
++			printf("  MobileGestalt: cache stat failed: %s\n", strerror(errno));
++		}
++		return;
++	}
++	n = read_whole(MG_CACHE, buf, sizeof(buf));
++	if (n != st.st_size || n < 16 || memcmp(buf, "bplist00", 8)) {
++		printf("  MobileGestalt: requested %ux, unsupported cache format/size\n", want);
++		return;
++	}
++	from = want == 2 ? s3 : s2;
++	to = want == 2 ? s2 : s3;
++	for (ssize_t i = 8; i + 16 <= n; i++) {
++		if (!memcmp(buf + i, from, 16)) {
++			old_offset = i;
++			matches++;
++		} else if (!memcmp(buf + i, to, 16)) {
++			matches++;
++		}
++	}
++	if (matches != 1) {
++		printf("  MobileGestalt: requested %ux, cache scale signature not unique (%u)\n", want, matches);
++		return;
++	}
++	if (old_offset < 0) {
++		printf("  MobileGestalt: cache already %ux before launchd\n", want);
++		return;
++	}
++	fd = open(MG_CACHE, O_WRONLY, 0);
++	if (fd >= 0) {
++		int ok = lseek(fd, old_offset, SEEK_SET) == old_offset && write(fd, to, 16) == 16;
++		close(fd);
++		if (ok) {
++			printf("  MobileGestalt: cache adjusted to %ux before launchd\n", want);
++			return;
++		}
++	}
++	printf("  MobileGestalt: cache adjustment to %ux failed\n", want);
+ }
+@@ -1149,3 +1197,3 @@
+ 		island_cache_sync();
+-		mg_scale_sync();
++		mg_writable = 1;
+ 		clock_restore();
+@@ -1917,2 +1965,3 @@
+ 	restore_var();
++	mg_scale_sync();
+ 	default_wallpaper();
