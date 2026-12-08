@@ -1,0 +1,161 @@
+diff --git a/metal-e1/userland/redwoodmetal.m b/metal-e1/userland/redwoodmetal.m
+--- a/metal-e1/userland/redwoodmetal.m
++++ b/metal-e1/userland/redwoodmetal.m
+@@ -714,6 +714,25 @@
+  */
+ static pthread_mutex_t rw_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* Opt-in, backboardd only. These totals survive the five-second stats reset. */
++static bool rw_pacing;
++static uint64_t rw_pacing_entered, rw_pacing_exited;
++
++static void
++rw_pacing_commit(bool entering)
++{
++	if (!rw_pacing) {
++		return;
++	}
++	pthread_mutex_lock(&rw_stats_lock);
++	if (entering) {
++		rw_pacing_entered++;
++	} else {
++		rw_pacing_exited++;
++	}
++	pthread_mutex_unlock(&rw_stats_lock);
++}
++
+ /* RWM_SYNC=1: -commit waits for the GPU itself, as it did until 25 October */
+ /* No GPU service at device creation (iOS 27 before its GPU driver): Mesa draws with softpipe,
+  * every IOSurface is served as a copy, and what a pass drew into one is copied back to it when
+@@ -1401,6 +1420,22 @@
+ 	}
+ 	static int token, snap_token, dump_token, trace_token, prof_token;
+ 	static dispatch_source_t perf_timer;
++
++	if (strcmp(getprogname(), "backboardd") == 0) {
++		char args[4096] = "";
++		size_t size = sizeof(args);
++
++		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++			static const char opt[] = "rw_pacing=1";
++			for (const char *at = args; (at = strstr(at, opt)) != NULL; at++) {
++				if ((at == args || at[-1] == ' ') &&
++				    (at[sizeof(opt) - 1] == '\0' || at[sizeof(opt) - 1] == ' ')) {
++					rw_pacing = true;
++					break;
++				}
++			}
++		}
++	}
+ 
+ 	notify_register_dispatch("com.redwood.metal.summary", &token,
+ 	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int t) {
+@@ -1465,6 +1500,7 @@
+ {
+ 	pthread_mutex_lock(&rw_stats_lock);
+ 	typeof(rw_perf) p = rw_perf;
++	uint64_t entered = rw_pacing_entered, exited = rw_pacing_exited;
+ 
+ 	memset(&rw_perf, 0, sizeof(rw_perf));
+ 	if (p.commits == 0 && p.compiles == 0) {
+@@ -1472,6 +1508,11 @@
+ 		rw_tex_shapes_other = 0;
+ 	}
+ 	pthread_mutex_unlock(&rw_stats_lock);
++	if (rw_pacing) {
++		m2m_log('I', "PACE", "producer at %llu us: entered %llu exited %llu active %llu",
++		    (unsigned long long)(rw_now_ns() / 1000), (unsigned long long)entered,
++		    (unsigned long long)exited, (unsigned long long)(entered - exited));
++	}
+ 	if (p.commits == 0 && p.compiles == 0) {
+ 		return;
+ 	}
+@@ -6654,9 +6695,11 @@
+  * RWM_SLOW_MS sets the threshold (default 6); RWM_SLOW=0 turns the lines off.
+  */
+ static void
+-rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
+-    const char *const *top, const unsigned *topn, unsigned ntop)
+-{
++rw_commit_report(uint64_t draws, uint64_t start, uint64_t replay_end, uint64_t cap_end,
++    uint64_t end, bool async, const char *const *top, const unsigned *topn, unsigned ntop)
++{
++	uint64_t commit_ns = end - start;
++	uint64_t wait_ns = async ? 0 : end - replay_end;
+ 	static int slow_ms = -1;
+ 
+ 	if (slow_ms < 0) {
+@@ -6707,8 +6750,16 @@
+ 		    top[best], left[best]);
+ 		left[best] = 0;
+ 	}
+-	m2m_log('W', "PERF", "slow: %.1f ms commit (%.1f ms GPU wait), %llu draws: %s\n",
+-	    commit_ns / 1e6, wait_ns / 1e6, (unsigned long long)draws, line);
++	char pacing[180] = "";
++	if (rw_pacing) {
++		snprintf(pacing, sizeof(pacing),
++		    " pace %llu..%llu us replay %.2f ms cap %.2f ms %s %.2f ms;",
++		    (unsigned long long)(start / 1000), (unsigned long long)(end / 1000),
++		    (replay_end - start) / 1e6, (cap_end - replay_end) / 1e6,
++		    async ? "submit" : "finish", (end - cap_end) / 1e6);
++	}
++	m2m_log('W', "PERF", "slow: %.1f ms commit (%.1f ms GPU wait),%s %llu draws: %s\n",
++	    commit_ns / 1e6, wait_ns / 1e6, pacing, (unsigned long long)draws, line);
+ }
+ 
+ - (void)commit
+@@ -6716,7 +6767,8 @@
+ 	char why[512] = { 0 };
+ 
+ 	BOOL queued = NO, trace = NO;
+-	uint64_t t_start = rw_now_ns(), t_wait = 0, draws = 0;
++	rw_pacing_commit(true);
++	uint64_t t_start = rw_now_ns(), draws = 0;
+ 	/* (rw_commit_report) what this commit is made of, in CoreAnimation's labels */
+ 	const char *top[RW_TOP] = { NULL };
+ 	unsigned topn[RW_TOP] = { 0 }, ntop = 0;
+@@ -6867,22 +6919,25 @@
+ 	 * of each commit, the processor and the GPU taking turns). RWM_SYNC=1: the old way.
+ 	 */
+ 	if (queued && mesa.submit != NULL && mesa.fence_wait != NULL && !_tracing && !rw_sync_commits()) {
++		uint64_t replay_end = rw_pacing ? rw_now_ns() : t_start;
+ 		dispatch_semaphore_t cap = rw_inflight_cap_sem();
+ 		if (cap != NULL) {
+ 			dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
+ 		}
++		uint64_t cap_end = rw_pacing && cap != NULL ? rw_now_ns() : replay_end;
+ 		void *fence = mesa.submit([[_queue device] mesaDevice]);
+ 		uint64_t t_end = rw_now_ns();
+ 
+-		rw_commit_report(draws, t_end - t_start, 0, top, topn, ntop);
++		rw_commit_report(draws, t_start, replay_end, cap_end, t_end, true, top, topn, ntop);
+ 		_status = RW_CB_SCHEDULED;
+ 		[self redwoodMaybeSnap];
+ 		[self redwoodReturnSlot];
+ 		[self redwoodAsyncComplete:fence submitted:t_end];
++		rw_pacing_commit(false);
+ 		return;
+ 	}
+ 	/* the draws and clears were queued (rwa_draw.deferred): one flush and one wait for all */
+-	t_wait = rw_now_ns();
++	uint64_t t_wait = rw_now_ns();
+ 	if (queued && mesa.finish != NULL &&
+ 	    mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+ 		m2m_log('E', "CMD", "the command buffer's draws did not finish: %s\n", why);
+@@ -6892,7 +6947,7 @@
+ 	{
+ 		uint64_t t_end = rw_now_ns();
+ 
+-		rw_commit_report(draws, t_end - t_start, t_end - t_wait, top, topn, ntop);
++		rw_commit_report(draws, t_start, t_wait, t_wait, t_end, false, top, topn, ntop);
+ 	}
+ 	if (_status != RW_CB_ERROR) {
+ 		if (rw_cpu_mode) {
+@@ -6909,6 +6964,7 @@
+ 	/* and only then the handlers, so that a handler which makes the next command buffer
+ 	 * is not waiting for a slot this one still holds */
+ 	[self redwoodDeliverHandlers];
++	rw_pacing_commit(false);
+ }
+ 
+ /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
