@@ -1,0 +1,60 @@
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -24,6 +24,7 @@
+ #include <assert.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+
+ #include "compiler/nir/nir.h"
+@@ -113,9 +114,17 @@
+                              const struct panfrost_shader_key *key,
+                              struct panfrost_shader_binary *binary)
+ {
+-#ifdef ENABLE_SHADER_CACHE
+-   if (!cache)
++   const char *name = uncompiled->nir->info.name;
++   const char *trace_env =
++      name && strcmp(name, "A2Xghfc") == 0
++         ? getenv("RWA_TRACE_A2_CACHE") : NULL;
++   const bool trace = trace_env && strcmp(trace_env, "1") == 0;
++#ifdef ENABLE_SHADER_CACHE
++   if (!cache) {
++      if (trace)
++         fprintf(stderr, "RWA A2Xghfc compiled-cache lookup=unavailable\n");
+       return false;
++   }
+
+    cache_key cache_key;
+    panfrost_disk_cache_compute_key(cache, uncompiled, key, cache_key);
+@@ -129,6 +138,19 @@
+    size_t size;
+    void *buffer = disk_cache_get(cache, cache_key, &size);
+
++   if (trace) {
++      char disk_hex[41], nir_hex[41], variant_hex[2 * sizeof(*key) + 1];
++      const uint8_t *variant = (const uint8_t *)key;
++      _mesa_sha1_format(disk_hex, cache_key);
++      _mesa_sha1_format(nir_hex, uncompiled->nir_sha1);
++      for (size_t i = 0; i < sizeof(*key); i++)
++         snprintf(variant_hex + 2 * i, 3, "%02x", (unsigned)variant[i]);
++      fprintf(stderr,
++              "RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu\n",
++              buffer ? "hit" : "miss", disk_hex, nir_hex, variant_hex,
++              buffer ? size : (size_t)0);
++   }
++
+    if (debug)
+       fprintf(stderr, "%s\n", buffer ? "found" : "missing");
+
+@@ -151,6 +173,8 @@
+
+    return true;
+ #else
++   if (trace)
++      fprintf(stderr, "RWA A2Xghfc compiled-cache lookup=disabled\n");
+    return false;
+ #endif
+ }
