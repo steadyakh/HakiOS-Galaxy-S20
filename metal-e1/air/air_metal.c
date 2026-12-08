@@ -1043,6 +1043,8 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "util/disk_cache.h"
 
@@ -1283,6 +1285,70 @@ x1sc_attach(struct pipe_screen *screen)
    disk_cache_set_callbacks(dc, x1sc_put, x1sc_get);
 }
 
+#if defined(GALLIUM_PANFROST)
+/* The Jesvi HFS /var option can own /dev/rufs_var. Don't install the raw blob
+ * callbacks in file-cache mode, even if the native cache cannot be enabled. */
+static bool
+x1sc_backboardd_file_cache(void)
+{
+   const char *prog = getprogname();
+   if (!prog || strcmp(prog, "backboardd") != 0)
+      return false;
+
+   const char *mode = getenv("RWA_PERSIST_SHADER_CACHE");
+   if (!mode || strcmp(mode, "1") != 0) {
+      fprintf(stderr, "RWA PERSIST CACHE mode=legacy (not requested)\n");
+      return false;
+   }
+
+   if (setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) != 0) {
+      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=environment\n");
+      return true;
+   }
+
+   /* Panfrost uses the linked image's LC_UUID as part of the cache namespace.
+    * Don't allow different builds to share the no-UUID fallback namespace. */
+   char id[64];
+   x1sc_uuid(id, sizeof(id));
+   if (strlen(id) != 32) {
+      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=no-build-uuid\n");
+      return true;
+   }
+
+   static const char parent[] = "/private/var/db/redwood-metal-cache";
+   char dir[128];
+   const uid_t uid = geteuid();
+   snprintf(dir, sizeof(dir), "%s/backboardd-%lu", parent, (unsigned long)uid);
+   struct stat st;
+   if (lstat(parent, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+       !(st.st_mode & S_ISVTX)) {
+      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=unsafe-parent path=%s\n", parent);
+      return true;
+   }
+   if ((mkdir(dir, 0700) != 0 && errno != EEXIST) ||
+       lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid ||
+       (st.st_mode & 0777) != 0700) {
+      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=private-directory path=%s\n", dir);
+      return true;
+   }
+
+   struct statfs fs;
+   const char *fstype = statfs(dir, &fs) == 0 ? fs.f_fstypename : "unknown";
+   if (setenv("MESA_SHADER_CACHE_DIR", dir, 1) != 0 ||
+       setenv("MESA_DISK_CACHE_MULTI_FILE", "true", 1) != 0 ||
+       setenv("MESA_DISK_CACHE_SINGLE_FILE", "false", 1) != 0 ||
+       setenv("MESA_SHADER_CACHE_MAX_SIZE", "64M", 1) != 0 ||
+       setenv("MESA_SHADER_CACHE_DISABLE", "false", 1) != 0) {
+      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=environment\n");
+      return true;
+   }
+
+   fprintf(stderr, "RWA PERSIST CACHE mode=multifile-requested uuid=%s fs=%s path=%s\n",
+           id, fstype, dir);
+   return true;
+}
+#endif
+
 struct rwa_device *
 rwa_device_open(char *why, size_t why_size)
 {
@@ -1316,6 +1382,7 @@ rwa_device_open(char *why, size_t why_size)
       software = true;
 #endif
    device->software = software;
+   bool file_shader_cache = false;
 
 #ifdef GALLIUM_FREEDRENO
    if (!software) {
@@ -1392,7 +1459,10 @@ rwa_device_open(char *why, size_t why_size)
          options_parsed = true;
       }
 
-      setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);   /* x1s: no directory; x1sc_attach gives it callbacks */
+      /* Default to the existing callback cache. The file-cache test enables
+       * Mesa before screen creation and never attaches the raw callbacks. */
+      setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+      file_shader_cache = x1sc_backboardd_file_cache();
       device->screen = panfrost_drm_screen_create(fd, &config);
       if (!device->screen) {
          say(why, why_size, "the kernel's panfrost device opened but panfrost made no screen "
@@ -1431,7 +1501,8 @@ rwa_device_open(char *why, size_t why_size)
     * while that is true.
     */
    device->pipe = device->screen->context_create(device->screen, NULL, 0);
-   x1sc_attach(device->screen);
+   if (!file_shader_cache)
+      x1sc_attach(device->screen);
    if (!device->pipe) {
       say(why, why_size, "%s gave no context, so nothing can be dispatched on it",
           device->screen->get_name(device->screen));
