@@ -1,0 +1,126 @@
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index 8940d99..1202333 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -83,8 +83,8 @@
+  * What is NOT here, and is not pretended: heaps, blit encoders, events, multisample
+  * resolve, and the rectangle half of a viewport -- the rest of docs/metal.md 10.8.
+  *
+- * Every sentence this file writes is a record in mali2metal's channel (m2m.h, /dev/m2m), which
+- * carries the PROCESS it was written by: a driver is a library, four or five Metal clients are
++ * Normal driver messages use mali2metal's channel (m2m.h, /dev/m2m), which
++ * carries the PROCESS they were written by: a driver is a library, four or five Metal clients are
+  * alive in one boot of this port, and a refusal nobody can attribute is half a refusal.
+  */
+ 
+@@ -95,6 +95,10 @@
+ #include <IOKit/IOKitLib.h>
+ #include <dlfcn.h>
+ #include <mach/mach.h>
++#include <mach-o/loader.h>
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
+ #include <mach/thread_status.h>
+ #include <sys/resource.h>
+ #include <notify.h>
+@@ -549,6 +553,75 @@ static struct {
+ 	int (*texture_mipmaps)(struct rwa_texture *, char *, size_t);
+ } mesa;
+ 
++/* Test 367 follow-up: identify the in-memory image that owns the symbol
++ * we will call, not the file that happens to be at the requested path. */
++static const char *
++rw_air_image_uuid(const struct mach_header_64 *mh, char uuid[33])
++{
++	if (!mh || mh->magic != MH_MAGIC_64 ||
++	    mh->sizeofcmds > (1u << 20) ||
++	    mh->ncmds > mh->sizeofcmds / sizeof(struct load_command))
++		return "unavailable";
++
++	const uint8_t *cmd = (const uint8_t *)(mh + 1);
++	size_t remaining = mh->sizeofcmds;
++	for (uint32_t i = 0; i < mh->ncmds; i++) {
++		struct load_command lc;
++		if (remaining < sizeof(lc))
++			return "unavailable";
++		memcpy(&lc, cmd, sizeof(lc));
++		if (lc.cmdsize < sizeof(lc) || lc.cmdsize > remaining)
++			return "unavailable";
++		if (lc.cmd == LC_UUID) {
++			struct uuid_command u;
++			static const char hex[] = "0123456789abcdef";
++			if (lc.cmdsize < sizeof(u))
++				return "unavailable";
++			memcpy(&u, cmd, sizeof(u));
++			for (size_t j = 0; j < sizeof(u.uuid); j++) {
++				uuid[2 * j] = hex[u.uuid[j] >> 4];
++				uuid[2 * j + 1] = hex[u.uuid[j] & 15];
++			}
++			uuid[32] = 0;
++			return uuid;
++		}
++		cmd += lc.cmdsize;
++		remaining -= lc.cmdsize;
++	}
++	return "no-lc-uuid";
++}
++
++static const char *
++rw_air_env_flag(const char *key)
++{
++	const char *value = getenv(key);
++	return !value ? "unset" : !strcmp(value, "0") ? "0" : !strcmp(value, "1") ? "1" : "other";
++}
++
++static void
++rw_air_load_trace(const char *proc, const char *requested, void *symbol, bool opened)
++{
++	Dl_info info = {0};
++	char uuid[33];
++#if __has_feature(ptrauth_calls)
++	/* Strip only the address used for symbol ownership; do not alter the callable pointer. */
++	symbol = symbol ? ptrauth_strip(symbol, ptrauth_key_function_pointer) : NULL;
++#endif
++	bool found = symbol && dladdr(symbol, &info) != 0;
++	/* stderr is the same USB-visible route as the AIR bridge's RWA TIME lines. */
++	fprintf(stderr,
++	        "RWA AIR LOAD v1 proc=%s pid=%ld status=%s requested=%s loaded=%s uuid=%s "
++	        "persist=%s trace=%s async=%s eager=%s prewarm=%s\n",
++	        proc, (long)getpid(),
++	        !opened ? "dlopen-failed" : !symbol ? "symbol-missing" :
++	        !found ? "owner-unavailable" : "resolved",
++	        requested, found && info.dli_fname ? info.dli_fname : "-",
++	        found ? rw_air_image_uuid(info.dli_fbase, uuid) : "unavailable",
++	        rw_air_env_flag("RWA_PERSIST_SHADER_CACHE"), rw_air_env_flag("RWA_TRACE_A2_CACHE"),
++	        rw_air_env_flag("RWA_ASYNC_MIN"), rw_air_env_flag("RWA_EAGER"),
++	        rw_air_env_flag("RWA_PREWARM_A2"));
++}
++
+ /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
+  * no library worth loading, and the device object still has to exist. */
+ static bool
+@@ -560,12 +633,21 @@ mesa_available(void)
+ 		return mesa.handle != NULL;
+ 	}
+ 	tried = true;
+-	mesa.handle = dlopen("/redwood/lib/libredwoodair.dylib", RTLD_NOW);
++	const char *proc = getprogname();
++	if (!proc)
++		proc = "unknown";
++	static const char air_path[] = "/redwood/lib/libredwoodair.dylib";
++	fprintf(stderr, "RWA AIR LOAD v1 proc=%s pid=%ld status=opening requested=%s\n",
++	        proc, (long)getpid(), air_path);
++	mesa.handle = dlopen(air_path, RTLD_NOW);
+ 	if (mesa.handle == NULL) {
+ 		m2m_log('E', "DEV", "no compiler library: %s\n", dlerror());
++		rw_air_load_trace(proc, air_path, NULL, false);
+ 		return false;
+ 	}
+-	*(void **)&mesa.device_open = dlsym(mesa.handle, "rwa_device_open");
++	void *air_open = dlsym(mesa.handle, "rwa_device_open");
++	*(void **)&mesa.device_open = air_open;
++	rw_air_load_trace(proc, air_path, air_open, true);
+ 	*(void **)&mesa.device_close = dlsym(mesa.handle, "rwa_device_close");
+ 	*(void **)&mesa.device_name = dlsym(mesa.handle, "rwa_device_name");
+ 	*(void **)&mesa.buffer_create = dlsym(mesa.handle, "rwa_buffer_create");
