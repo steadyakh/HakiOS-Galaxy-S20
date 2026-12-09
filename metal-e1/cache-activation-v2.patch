@@ -1,0 +1,361 @@
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index bcb10e5..6bcfa51 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -1285,27 +1285,41 @@ x1sc_attach(struct pipe_screen *screen)
+    disk_cache_set_callbacks(dc, x1sc_put, x1sc_get);
+ }
+ 
++/* This experimental build must never fall back to the raw store in
++ * backboardd, even if launchd dropped the environment. */
++static bool
++x1sc_is_backboardd(void)
++{
++   const char *prog = getprogname();
++   return prog && strcmp(prog, "backboardd") == 0;
++}
++
++static const char *
++x1sc_env_state(const char *name)
++{
++   const char *v = getenv(name);
++   return !v ? "unset" : !strcmp(v, "0") ? "0" : !strcmp(v, "1") ? "1" : "other";
++}
++
+ #if defined(GALLIUM_PANFROST)
+ /* The Jesvi HFS /var option can own /dev/rufs_var. Don't install the raw blob
+  * callbacks in file-cache mode, even if the native cache cannot be enabled. */
+ static bool
+ x1sc_backboardd_file_cache(void)
+ {
+-   const char *prog = getprogname();
+-   if (!prog || strcmp(prog, "backboardd") != 0)
++   if (!x1sc_is_backboardd())
+       return false;
+ 
+-   const char *mode = getenv("RWA_PERSIST_SHADER_CACHE");
+-   if (!mode || strcmp(mode, "1") != 0) {
+-      fprintf(stderr, "RWA PERSIST CACHE mode=legacy (not requested)\n");
+-      return false;
+-   }
+-
+    if (setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) != 0) {
+       fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=environment\n");
+       return true;
+    }
+ 
++   if (strcmp(x1sc_env_state("RWA_PERSIST_SHADER_CACHE"), "1") != 0) {
++      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=launch-flag-missing raw=off\n");
++      return true;
++   }
++
+    /* Panfrost uses the linked image's LC_UUID as part of the cache namespace.
+     * Don't allow different builds to share the no-UUID fallback namespace. */
+    char id[64];
+@@ -1320,14 +1334,21 @@ x1sc_backboardd_file_cache(void)
+    const uid_t uid = geteuid();
+    snprintf(dir, sizeof(dir), "%s/backboardd-%lu", parent, (unsigned long)uid);
+    struct stat st;
+-   if (lstat(parent, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+-       !(st.st_mode & S_ISVTX)) {
++   if (lstat(parent, &st) != 0) {
++      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=parent-stat errno=%d path=%s\n",
++              errno, parent);
++      return true;
++   }
++   if (!S_ISDIR(st.st_mode) || st.st_uid != 0 || !(st.st_mode & S_ISVTX)) {
+       fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=unsafe-parent path=%s\n", parent);
+       return true;
+    }
+-   if ((mkdir(dir, 0700) != 0 && errno != EEXIST) ||
+-       lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid ||
+-       (st.st_mode & 0777) != 0700) {
++   if ((mkdir(dir, 0700) != 0 && errno != EEXIST) || lstat(dir, &st) != 0) {
++      fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=private-directory-io errno=%d path=%s\n",
++              errno, dir);
++      return true;
++   }
++   if (!S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 0777) != 0700) {
+       fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=private-directory path=%s\n", dir);
+       return true;
+    }
+@@ -1337,6 +1358,7 @@ x1sc_backboardd_file_cache(void)
+    if (setenv("MESA_SHADER_CACHE_DIR", dir, 1) != 0 ||
+        setenv("MESA_DISK_CACHE_MULTI_FILE", "true", 1) != 0 ||
+        setenv("MESA_DISK_CACHE_SINGLE_FILE", "false", 1) != 0 ||
++       setenv("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ", "false", 1) != 0 ||
+        setenv("MESA_SHADER_CACHE_MAX_SIZE", "64M", 1) != 0 ||
+        setenv("MESA_SHADER_CACHE_DISABLE", "false", 1) != 0) {
+       fprintf(stderr, "RWA PERSIST CACHE mode=unavailable reason=environment\n");
+@@ -1353,6 +1375,18 @@ struct rwa_device *
+ rwa_device_open(char *why, size_t why_size)
+ {
+    RWA_GUARD();
++   const bool backboardd = x1sc_is_backboardd();
++   static bool reported;
++   if (backboardd && !reported) {
++      char id[64];
++      x1sc_uuid(id, sizeof(id));
++      fprintf(stderr,
++              "RWA CACHE BOOT v2 proc=backboardd pid=%ld uid=%ld uuid=%s persist=%s trace=%s async=%s eager=%s prewarm=%s raw=off second-context=off\n",
++              (long)getpid(), (long)geteuid(), id,
++              x1sc_env_state("RWA_PERSIST_SHADER_CACHE"), x1sc_env_state("RWA_TRACE_A2_CACHE"),
++              x1sc_env_state("RWA_ASYNC_MIN"), x1sc_env_state("RWA_EAGER"), x1sc_env_state("RWA_PREWARM_A2"));
++      reported = true;
++   }
+    struct rwa_device *device = calloc(1, sizeof(*device));
+    if (!device) {
+       say(why, why_size, "out of memory making a device");
+@@ -1383,6 +1417,14 @@ rwa_device_open(char *why, size_t why_size)
+ #endif
+    device->software = software;
+    bool file_shader_cache = false;
++   if (backboardd)
++      fprintf(stderr, "RWA CACHE BOOT v2 screen-request=%s\n",
++#if defined(GALLIUM_PANFROST)
++              software ? "software" : "panfrost"
++#else
++              software ? "software" : "not-panfrost"
++#endif
++      );
+ 
+ #ifdef GALLIUM_FREEDRENO
+    if (!software) {
+@@ -1440,6 +1482,8 @@ rwa_device_open(char *why, size_t why_size)
+        */
+       int fd = drmOpenWithType("panfrost", NULL, DRM_NODE_RENDER);
+       if (fd < 0) {
++         if (backboardd)
++            fprintf(stderr, "RWA CACHE BOOT v2 screen=failed driver=panfrost stage=drm-open errno=%d\n", errno);
+          say(why, why_size, "there is no GPU here: no panfrost device to open, which is what "
+                             "a kernel booted without mali=1 looks like");
+          goto fail;
+@@ -1465,6 +1509,8 @@ rwa_device_open(char *why, size_t why_size)
+       file_shader_cache = x1sc_backboardd_file_cache();
+       device->screen = panfrost_drm_screen_create(fd, &config);
+       if (!device->screen) {
++         if (backboardd)
++            fprintf(stderr, "RWA CACHE BOOT v2 screen=failed driver=panfrost\n");
+          say(why, why_size, "the kernel's panfrost device opened but panfrost made no screen "
+                             "for it, so this GPU is present and unusable");
+          goto fail;
+@@ -1501,7 +1547,7 @@ rwa_device_open(char *why, size_t why_size)
+     * while that is true.
+     */
+    device->pipe = device->screen->context_create(device->screen, NULL, 0);
+-   if (!file_shader_cache)
++   if (!file_shader_cache && !backboardd)
+       x1sc_attach(device->screen);
+    if (!device->pipe) {
+       say(why, why_size, "%s gave no context, so nothing can be dispatched on it",
+@@ -8584,6 +8630,9 @@ rwa_bg_compile(void *arg)
+ static int
+ rwa_bg_start(struct rwa_render *render, const char *fname)
+ {
++   /* This probe measures the ordinary first draw, not a second context. */
++   if (x1sc_is_backboardd())
++      return 0;
+    static int min_instrs = -1;
+    if (min_instrs < 0) {
+       const char *e = getenv("RWA_ASYNC_MIN");
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+index 43791df..a40f88d 100644
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -38,6 +38,9 @@
+ 
+ #ifdef ENABLE_SHADER_CACHE
+ static bool debug = false;
++extern const char *rwa_disk_cache_backend(const struct disk_cache *cache);
++extern void rwa_disk_cache_trace_entry(struct disk_cache *cache, const cache_key key,
++                                       const char *key_hex);
+ #endif
+ 
+ extern int midgard_debug;
+@@ -101,6 +104,14 @@ panfrost_disk_cache_store(struct disk_cache *cache,
+    blob_write_bytes(&blob, &binary->sysvals, sizeof(binary->sysvals));
+ 
+    disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
++   const char *name = uncompiled->nir->info.name;
++   const char *trace = name && strcmp(name, "A2Xghfc") == 0 ? getenv("RWA_TRACE_A2_CACHE") : NULL;
++   if (trace && strcmp(trace, "1") == 0) {
++      char hex[41];
++      _mesa_sha1_format(hex, cache_key);
++      fprintf(stderr, "RWA CACHE PUT A2Xghfc key=%s backend=%s bytes=%zu state=submitted-not-verified\n",
++              hex, rwa_disk_cache_backend(cache), blob.size);
++   }
+    blob_finish(&blob);
+ #endif
+ }
+@@ -146,9 +157,10 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+       for (size_t i = 0; i < sizeof(*key); i++)
+          snprintf(variant_hex + 2 * i, 3, "%02x", (unsigned)variant[i]);
+       fprintf(stderr,
+-              "RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu\n",
++              "RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu backend=%s\n",
+               buffer ? "hit" : "miss", disk_hex, nir_hex, variant_hex,
+-              buffer ? size : (size_t)0);
++              buffer ? size : (size_t)0, rwa_disk_cache_backend(cache));
++      rwa_disk_cache_trace_entry(cache, cache_key, disk_hex);
+    }
+ 
+    if (debug)
+@@ -212,5 +224,9 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+    driver_flags |= ((uint64_t)(midgard_debug | bifrost_debug) << 32);
+ 
+    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
++#else
++   const char *trace = getenv("RWA_TRACE_A2_CACHE");
++   if (trace && strcmp(trace, "1") == 0)
++      fprintf(stderr, "RWA CACHE BACKEND active=none stage=shader-cache-not-built\n");
+ #endif
+ }
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index e2ab8b9..a40dd21 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -93,6 +93,57 @@ disk_cache_init_queue(struct disk_cache *cache)
+                           UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, NULL);
+ }
+ 
++static const char *
++rwa_native_cache_type(enum disk_cache_type type)
++{
++   switch (type) {
++   case DISK_CACHE_MULTI_FILE: return "multifile";
++   case DISK_CACHE_SINGLE_FILE: return "singlefile";
++   case DISK_CACHE_DATABASE: return "database";
++   default: return "none";
++   }
++}
++
++static bool
++rwa_cache_trace_boot(void)
++{
++#ifdef __APPLE__
++   const char *prog = getprogname();
++   return prog && strcmp(prog, "backboardd") == 0;
++#else
++   return false;
++#endif
++}
++
++/* Shared with the Panfrost A2 diagnostic. Not part of the Mesa public ABI. */
++const char *rwa_disk_cache_backend(const struct disk_cache *cache);
++void rwa_disk_cache_trace_entry(struct disk_cache *cache, const cache_key key, const char *key_hex);
++
++const char *
++rwa_disk_cache_backend(const struct disk_cache *cache)
++{
++   if (!cache) return "none";
++   if (cache->blob_get_cb) return "blob-callback";
++   if (cache->path_init_failed) return "none";
++   return rwa_native_cache_type(cache->type);
++}
++
++void
++rwa_disk_cache_trace_entry(struct disk_cache *cache, const cache_key key, const char *key_hex)
++{
++   if (!cache || cache->path_init_failed || cache->blob_get_cb ||
++       cache->type != DISK_CACHE_MULTI_FILE)
++      return;
++   char *filename = disk_cache_get_cache_filename(cache, key);
++   struct stat st;
++   int rc = filename ? stat(filename, &st) : -1;
++   int error = filename ? (rc ? errno : 0) : EINVAL;
++   fprintf(stderr, "RWA CACHE ENTRY key=%s file=%s exists=%s disk-bytes=%" PRIdMAX " errno=%d\n",
++           key_hex, filename ? filename : "-", rc == 0 ? "yes" : "no",
++           rc == 0 ? (intmax_t)st.st_size : 0, error);
++   free(filename);
++}
++
+ static struct disk_cache *
+ disk_cache_type_create(const char *gpu_name,
+                        const char *driver_id,
+@@ -103,6 +154,9 @@ disk_cache_type_create(const char *gpu_name,
+ {
+    void *local;
+    struct disk_cache *cache = NULL;
++   const bool trace = rwa_cache_trace_boot();
++   const char *stage = "allocate";
++   int stage_errno = 0;
+ 
+    uint8_t cache_version = CACHE_VERSION;
+    size_t cv_size = sizeof(cache_version);
+@@ -120,14 +174,20 @@ disk_cache_type_create(const char *gpu_name,
+    cache->path_init_failed = true;
+    cache->type = DISK_CACHE_NONE;
+ 
++   stage = "mesa-disabled";
+    if (!disk_cache_enabled())
+       goto path_fail;
+ 
++   stage = "create-directory";
++   errno = 0;
+    char *path = disk_cache_generate_cache_dir(local, gpu_name, driver_id,
+                                               cache_dir_name, cache_type);
+-   if (!path)
++   if (!path) {
++      stage_errno = errno;
+       goto path_fail;
++   }
+ 
++   stage = "copy-path";
+    cache->path = ralloc_strdup(cache, path);
+    if (cache->path == NULL)
+       goto path_fail;
+@@ -139,6 +199,7 @@ disk_cache_type_create(const char *gpu_name,
+    if (strcmp(driver_id, "make_check_uncompressed") == 0)
+       cache->compression_disabled = true;
+ 
++   stage = "load-backend-index";
+    if (cache_type == DISK_CACHE_SINGLE_FILE) {
+       if (!disk_cache_load_cache_index_foz(local, cache))
+          goto path_fail;
+@@ -155,20 +216,35 @@ disk_cache_type_create(const char *gpu_name,
+    cache->stats.enabled = debug_get_bool_option("MESA_SHADER_CACHE_SHOW_STATS",
+                                                 false);
+ 
+-   if (!disk_cache_mmap_cache_index(local, cache, path))
++   stage = "map-cache-index";
++   errno = 0;
++   if (!disk_cache_mmap_cache_index(local, cache, path)) {
++      stage_errno = errno;
++      /* The multifile writer needs cache->size, which the mmap initializes.
++       * Leave a keyable cache object but do not dispatch file I/O on failure. */
++      if (cache_type == DISK_CACHE_MULTI_FILE)
++         cache->type = DISK_CACHE_NONE;
+       goto path_fail;
++   }
+ 
+    cache->max_size = max_size;
+ 
+    if (cache->type == DISK_CACHE_DATABASE)
+       mesa_cache_db_multipart_set_size_limit(&cache->cache_db, cache->max_size);
+ 
++   stage = "create-queue";
+    if (!disk_cache_init_queue(cache))
+       goto fail;
+ 
+    cache->path_init_failed = false;
+ 
+  path_fail:
++   if (trace)
++      fprintf(stderr,
++              "RWA CACHE BACKEND requested=%s active=%s stage=%s errno=%d uuid=%s gpu=%s flags=%" PRIx64 " path=%s\n",
++              rwa_native_cache_type(cache_type), rwa_disk_cache_backend(cache),
++              cache->path_init_failed ? stage : "ready", stage_errno, driver_id, gpu_name,
++              driver_flags, cache->path ? cache->path : "-");
+ 
+    /* x1s: with no cache directory (MESA_SHADER_CACHE_DISABLE) the queue is still made, so that blob callbacks
+     * set later (disk_cache_set_callbacks, as Android's EGL blob cache does) receive the puts */
+@@ -213,6 +289,9 @@ disk_cache_type_create(const char *gpu_name,
+    return cache;
+ 
+  fail:
++   if (trace)
++      fprintf(stderr, "RWA CACHE BACKEND requested=%s active=none stage=%s result=no-cache uuid=%s\n",
++              rwa_native_cache_type(cache_type), stage, driver_id);
+    if (cache)
+       ralloc_free(cache);
+    ralloc_free(local);
