@@ -33,6 +33,7 @@
 #include <asm/unaligned.h>
 #include <init.h>
 #include <vsprintf.h>
+#include "x1s-diag.h"
 
 #define LOGO_MAGIC	0x474c4b48	/* "HKLG" */
 #define HKUB_MAGIC	0x42554b48	/* "HKUB" */
@@ -517,7 +518,7 @@ static void draw_menu(enum menu_page page, int sel, bool full)
 			text_centred(vp->ysize * 52 / 100, "Connect the phone to a computer by USB.", 1, MENU_SECOND);
 			text_centred(vp->ysize * 58 / 100, "Run on the computer:", 1, MENU_SECOND);
 			text_centred(vp->ysize * 62 / 100, "fastboot oem console > x1s-boot.log 2>&1", 1, MENU_BLUE);
-			text_centred(vp->ysize * 70 / 100, "Export clears the current console record.", 1, MENU_SECOND);
+			text_centred(vp->ysize * 70 / 100, "Read-only export keeps this console record.", 1, MENU_SECOND);
 			text_centred(vp->ysize * 74 / 100, "Does not include previous iOS boots.", 1, MENU_SECOND);
 		}
 		text_centred(footer, "Volume Up / Down to move", 1, MENU_SECOND);
@@ -538,7 +539,7 @@ static void draw_menu(enum menu_page page, int sel, bool full)
 				    index == 6 && !strcmp(titles[i], "More...") ?
 				    "Hardware Tools" : titles[i];
 		const char *desc = style ? style->description :
-				   index == MENU_OPEN_POWER ? "Restart, open TWRP or turn off" :
+				   index == MENU_OPEN_POWER ? "Restart or turn off the phone" :
 				   index == MENU_OPEN_ADVANCED ? "Hardware tools and diagnostics" :
 				   index == MENU_OPEN_EXPORT ? "Export this boot's console over USB" : NULL;
 		enum menu_glyph glyph = style ? style->glyph :
@@ -616,9 +617,9 @@ static int picked = -1;
 
 static int do_x1spick(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
-	if (argc < 2)
+	if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '9' || argv[1][1])
 		return CMD_RET_USAGE;
-	picked = simple_strtol(argv[1], NULL, 10);
+	picked = argv[1][0] - '0';
 	return CMD_RET_SUCCESS;
 }
 
@@ -648,9 +649,11 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	for (i = 0; i < MAX_ITEMS; i++) {
 		snprintf(name, sizeof(name), "x1smenu_%d", i);
 		s = env_get(name);
-		configured[i] = s && (eq = strchr(s, '=')) && eq[1];
-		if (configured[i])
-			snprintf(titles[i], sizeof(titles[0]), "%.*s", (int)(eq - s), s);
+		configured[i] = false;
+		if (!s || !(eq = strchr(s, '=')) || !eq[1])
+			continue;
+		configured[i] = true;
+		snprintf(titles[i], sizeof(titles[0]), "%.*s", (int)(eq - s), s);
 	}
 	menu_rows(page, false);
 	if (!nitems)
@@ -694,10 +697,10 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 		if (picked >= 0 && picked < MAX_ITEMS && configured[picked]) {
 			ulong t = get_timer(0);
 
+			action = picked;
 			/* the answer to the computer's "oem run" goes out before USB is let go */
 			while (udc && get_timer(t) < 200)
 				dm_usb_gadget_handle_interrupts(udc);
-			action = picked;
 			break;
 		}
 		if (get_timer(keys_at) < 20)
@@ -723,10 +726,13 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 						page = MENU_ADVANCED;
 						break;
 					case MENU_OPEN_EXPORT:
+						/* This item is only listed after successful USB setup. */
+						x1s_diag_begin();
 						page = MENU_EXPORT;
 						break;
 					case MENU_BACK:
 						if (page == MENU_EXPORT) {
+							x1s_diag_end();
 							page = MENU_ADVANCED;
 							focus = MENU_OPEN_EXPORT;
 						} else {
@@ -773,6 +779,8 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 		}
 		last = now;
 	}
+	if (page == MENU_EXPORT)
+		x1s_diag_end();
 	if (touch_active)
 		x1s_menu_touch_end();
 	if (udc) {
