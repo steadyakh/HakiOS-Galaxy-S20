@@ -1,0 +1,689 @@
+diff --git a/tools/x1s/test-recovery-touch.c b/tools/x1s/test-recovery-touch.c
+new file mode 100644
+index 0000000..1b3e120
+--- /dev/null
++++ b/tools/x1s/test-recovery-touch.c
+@@ -0,0 +1,70 @@
++/*
++ * Host geometry/state test; does not exercise the phone's touch controller.
++ * cc -std=c11 -Wall -Wextra -Werror tools/x1s/test-recovery-touch.c -o /tmp/test-recovery-touch
++ */
++#include <assert.h>
++#include <stdio.h>
++#include "../../xnuloader/x1s_recovery_layout.h"
++
++static void test_geometry(int w, int h)
++{
++	struct recovery_layout l;
++	assert(recovery_layout_make(&l,w,h));
++	for (int i=0; i<3; i++) {
++		struct recovery_rect r=l.row[i];
++		int mid=r.x+r.w/2, y=r.y+r.h/2;
++		assert(recovery_hit(&l,0,mid,y)==i);
++		assert(recovery_hit(&l,0,r.x-1,y)==-1);
++		assert(recovery_hit(&l,0,r.x+r.w,y)==-1);
++		assert(recovery_hit(&l,0,r.x,y)==i);
++	}
++	assert(recovery_hit(&l,0,l.row[0].x,l.row[0].y)==-1);
++	assert(recovery_hit(&l,0,w/2,l.row[1].y+l.row[1].h)==-1);
++	assert(recovery_hit(&l,0,w/2,l.row[1].y-1)==0);
++	assert(recovery_hit(&l,0,w/2,l.row[1].y)==1);
++	assert(recovery_hit(&l,1,w/2,l.back.y+l.back.h/2)==0);
++	assert(recovery_hit(&l,1,w/2,l.row[0].y+l.row[0].h/2)==-1);
++}
++
++int main(void)
++{
++	struct recovery_layout l;
++	int x,y;
++	test_geometry(320, 500);
++	test_geometry(750, 1624);
++	test_geometry(1080, 2400);
++	test_geometry(1440, 3200);
++	assert(!recovery_layout_make(&l,0,0));
++	assert(!recovery_layout_make(&l,1000,600));
++	for (unsigned o=0; o<8; o++) {
++		assert(recovery_map(37,90,37,637,90,2290,o,750,1624,&x,&y));
++		assert(x==(o&1?749:0) && y==(o&2?1623:0));
++		assert(recovery_map(637,90,37,637,90,2290,o,750,1624,&x,&y));
++		assert(x==(((o&1)!=0)^((o&4)==0)?749:0));
++		assert(y==(((o&2)!=0)^((o&4)!=0)?1623:0));
++		assert(recovery_map(337,1190,37,637,90,2290,o,750,1624,&x,&y));
++		assert(x==375 && y==812);
++	}
++	assert(!recovery_map(1,1,1,1,0,10,0,750,1624,&x,&y));
++	assert(!recovery_map(11,0,0,10,0,10,0,750,1624,&x,&y));
++	assert(!recovery_map(1,1,0,10,0,UINT64_MAX,0,750,1624,&x,&y));
++	assert(!recovery_map(1,1,0,10,0,10,8,750,1624,&x,&y));
++
++	struct recovery_gesture g={0,-1};
++	for (int i=0; i<3; i++) {
++		assert(recovery_contact(&g,0,i)==-1);
++		assert(recovery_contact(&g,1,i)==-1);
++		assert(recovery_contact(&g,1,i)==-1);
++		assert(recovery_contact(&g,0,i)==i);
++		assert(recovery_contact(&g,0,i)==-1);
++	}
++	assert(recovery_contact(&g,1,0)==-1);
++	assert(recovery_contact(&g,1,1)==-1); /* crossing into next row */
++	assert(recovery_contact(&g,1,0)==-1); /* moving back must not re-arm */
++	assert(recovery_contact(&g,0,0)==-1);
++	assert(recovery_contact(&g,1,-1)==-1);
++	assert(recovery_contact(&g,0,2)==-1); /* swipe starting outside */
++	assert(recovery_contact(&g,1,2)==-1);
++	assert(recovery_contact(&g,0,-1)==-1);
++	puts("PASS: Jesvi recovery geometry, orientation, and tap/release");
++}
+diff --git a/xnuloader/build.sh b/xnuloader/build.sh
+index 924c703..b21285e 100755
+--- a/xnuloader/build.sh
++++ b/xnuloader/build.sh
+@@ -66,7 +66,24 @@ if [ -n "${X1S_RECOVERY_MENU_TEST:-}" ] && { [ "${X1S_RECOVERY_MENU_TEST}" != 1
+ 	exit 1
+ fi
+ 
+-"$CC" ${X1S_RECOVERY_MENU_TEST:+-DX1S_RECOVERY_MENU_TEST=1} $PCIE_MAP_DEFINE --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
++TOUCH_DEFINES=
++if [ "${X1S_RECOVERY_MENU_TEST:-}" = 1 ]; then
++	case "${X1S_RECOVERY_TOUCH:-probe}" in
++		off) touch=0 ;;
++		probe) touch=1 ;;
++		actions) touch=2 ;;
++		*) echo 'X1S_RECOVERY_TOUCH must be off, probe, or actions' >&2; exit 1 ;;
++	esac
++	case "${X1S_RECOVERY_ORIENT:-0}" in
++		[0-7]) orient="${X1S_RECOVERY_ORIENT:-0}" ;;
++		*) echo 'X1S_RECOVERY_ORIENT must be 0 through 7' >&2; exit 1 ;;
++	esac
++	TOUCH_DEFINES="-DX1S_RECOVERY_TOUCH=$touch -DX1S_RECOVERY_ORIENT=$orient"
++elif [ -n "${X1S_RECOVERY_TOUCH:-}${X1S_RECOVERY_ORIENT:-}" ]; then
++	echo 'Touch options require X1S_RECOVERY_MENU_TEST=1' >&2; exit 1
++fi
++
++"$CC" $TOUCH_DEFINES ${X1S_RECOVERY_MENU_TEST:+-DX1S_RECOVERY_MENU_TEST=1} $PCIE_MAP_DEFINE --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
+   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter ${LOG_IN_BOOT:+-DLOG_IN_BOOT=1} ${FLASH_BOOT_ONLY:+-DFLASH_BOOT_ONLY=1} ${CELLULAR_CP_BOOT_PREFLIGHT:+-DCELLULAR_CP_BOOT_PREFLIGHT=1} ${CELLULAR_CP_GPIO_PREFLIGHT:+-DCELLULAR_CP_GPIO_PREFLIGHT=1} ${CELLULAR_SPI_LOOPBACK:+-DCELLULAR_SPI_LOOPBACK=1} ${CELLULAR_MMIO_PREFLIGHT:+-DCELLULAR_MMIO_PREFLIGHT=1} ${CELLULAR_RESERVE_CP:+-DCELLULAR_RESERVE_CP=1} ${CELLULAR_PREFLIGHT_ONLY:+-DCELLULAR_PREFLIGHT_ONLY=1} ${GIC_V2:+-DGIC_V2=1} ${SUPER_TAIL_START:+-DSUPER_TAIL_START=${SUPER_TAIL_START}ULL} ${SUPER_ROOT_LEN:+-DSUPER_ROOT_LEN=${SUPER_ROOT_LEN}ULL} ${USERDATA_WIN_OFF:+-DUSERDATA_WIN_OFF=${USERDATA_WIN_OFF}ULL -DUSERDATA_WIN_LEN=${USERDATA_WIN_LEN}ULL} -c loader.c -o loader.obj
+ # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)
+ # is in the middle of the phone's largest block of RAM, which XNU needs in one piece.
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index 30b4982..ba94828 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -4849,9 +4849,9 @@ boot_logo(void)
+ enum { MENU_BOOT, MENU_USB, MENU_TWRP, MENU_DOWNLOAD, MENU_REBOOT, MENU_OFF, MENU_COUNT };
+ #if X1S_RECOVERY_MENU_TEST
+ #define MENU_VISIBLE_COUNT (MENU_TWRP + 1)
+-static const char *const menu_items[MENU_VISIBLE_COUNT] = {
+-	"Boot iOS", "Boot logs (USB)", "Restart into TWRP"
+-};
++#include "x1s_recovery_screen.h"
++#include "x1s_recovery_touch.h"
++#define menu_items recovery_title
+ #else
+ #define MENU_VISIBLE_COUNT MENU_COUNT
+ static const char *const menu_items[MENU_VISIBLE_COUNT] = {
+@@ -4869,10 +4869,14 @@ menu_draw(int selected, const char *banner, int countdown)
+ 	int w = (int)SCREEN.width;
+ 	char line[64];
+ 
++#if X1S_RECOVERY_MENU_TEST
++	if (recovery_draw(selected, banner, 0, 0))
++		return;
++#endif
+ 	menu_fill(0, 0, w, (int)SCREEN.height, 0x000000, 0);
+ 	menu_text_center(300, "JesviOS", 10, 0xffffff);
+-	#if X1S_RECOVERY_MENU_TEST
+-	menu_text_center(500, "Recovery Utilities", 4, 0x8e8e93);
++#if X1S_RECOVERY_MENU_TEST
++	menu_text_center(500, "Recovery Menu", 4, 0x8e8e93);
+ #else
+ 	menu_text_center(500, "Galaxy S20  -  iOS 16.5", 3, 0x8e8e93);
+ #endif
+@@ -4945,6 +4949,16 @@ menu_choose(const char *banner, int wait)
+ 			last_pet = now;
+ 			wdt_pet();
+ 		}
++#if X1S_RECOVERY_MENU_TEST
++		recovery_touch_selected = 0;
++		if (k == 0) {
++			int tap = recovery_touch_poll(0);
++			if (tap >= 0) {
++				recovery_touch_selected = 1;
++				return tap;
++			}
++		}
++#endif
+ 		if (k == 0) {
+ 			if (!touched) {
+ 				int remaining = wait - (int)((now - began) / freq);
+@@ -5154,6 +5168,19 @@ ufn_pump(void)
+ 	return 1;
+ }
+ 
++/* Only the Jesvi log page gets a touch Back target. */
++static int
++log_menu_back(void)
++{
++	if (menu_key() == 's')
++		return 1;
++#if X1S_RECOVERY_MENU_TEST
++	return recovery_touch_poll(1) >= 0;
++#else
++	return 0;
++#endif
++}
++
+ static int ufn_leave;                   /* Power pressed, or "oem boot": out of the command loop */
+ 
+ /* until endpoint 1's transfer `tx` finishes: the bytes, or -1 (aborted, unplugged, Power pressed) */
+@@ -5170,7 +5197,7 @@ ufn_wait(int tx)
+ 			return -1;
+ 		}
+ 		if (!ufn_pump()) {
+-			if (menu_key() == 's') {
++			if (log_menu_back()) {
+ 				ufn_leave = 1;
+ 				USBFN->abort_transfer(USBFN, 1, tx ? UsbfnDirDeviceTx : UsbfnDirDeviceRx);
+ 				return -1;
+@@ -5382,8 +5409,11 @@ log_access(void)
+ 		}
+ 	}
+ 	if (!ufn_start()) {
+-		menu_status("Log access", "USB could not be started", "(no EFI_USBFN_IO_PROTOCOL)", NULL, NULL);
+-		while (menu_key() != 's') {
++#if X1S_RECOVERY_MENU_TEST
++		if (!recovery_draw(0, NULL, 1, 0))
++#endif
++			menu_status("Log access", "USB could not be started", "(no EFI_USBFN_IO_PROTOCOL)", NULL, NULL);
++		while (!log_menu_back()) {
+ 			BS->stall(20000);
+ 			wdt_pet();
+ 		}
+@@ -5393,8 +5423,9 @@ log_access(void)
+ #if X1S_RECOVERY_MENU_TEST
+ 	staged_len = 0;
+ 	print("X1S RECOVERY MENU v1: USB log access (read-only)\n");
+-	menu_status("Boot logs (USB)", "Connect USB to your computer", "oem menulog: this loader session",
+-	    "oem lastlog: previous saved boot", "Then retrieve with get_staged");
++	if (!recovery_draw(0, NULL, 1, 1))
++		menu_status("Boot Logs (USB)", "Connect USB to your computer", "oem menulog: this loader session",
++		    "oem lastlog: previous saved boot", "Then retrieve with get_staged");
+ #else
+ 	menu_status("Log access (USB)", "Connect the phone to the Mac, then:", "./x1slte.sh ulog    the last log",
+ 	    "./x1slte.sh uflash  a new build", "./x1slte.sh uboot   boot iOS");
+@@ -5407,7 +5438,7 @@ log_access(void)
+ 
+ 		if (!ufn_configured) {
+ 			if (!ufn_pump()) {
+-				if (menu_key() == 's') {
++				if (log_menu_back()) {
+ 					break;
+ 				}
+ 				BS->stall(2000);
+@@ -5504,7 +5535,9 @@ y2s_menu_loop(void)
+ 
+ 	misc_keep_recovery();
+ #if X1S_RECOVERY_MENU_TEST
+-	print("X1S RECOVERY MENU v1: button menu ready\n");
++	print("X1S RECOVERY MENU v1: button menu ready\n"); /* retained for the existing packer/checklists */
++	print("X1S RECOVERY MENU v2: HTML-style Jesvi recovery\n");
++	recovery_probe();
+ #endif
+ 
+ 	for (;;) {
+@@ -5521,7 +5554,7 @@ y2s_menu_loop(void)
+ 			wait = 0;
+ 			banner = "the kernel asked for Log access";
+ 		} else if (X1S_RECOVERY_MENU_TEST) {
+-			choice = menu_choose(banner, 0);    /* physical selection only, no default countdown */
++			choice = menu_choose(banner, 0);    /* no default countdown */
+ 		} else if (bootui && first) {
+ 			choice = bootui_choose();
+ 		} else {
+@@ -5552,6 +5585,9 @@ y2s_menu_loop(void)
+ 			log_len = 0;
+ #if X1S_RECOVERY_MENU_TEST
+ 			print("X1S RECOVERY MENU v1: Boot iOS\n");
++			print(RECOVERY_TOUCH_PREFIX "Boot iOS input=%s\n", recovery_touch_selected ? "touch" : "button");
++			/* Do not call a firmware touch driver after handing the device to XNU. */
++			recovery_pointer = NULL;
+ #endif
+ 			print("== XNULOADER run (menu) ==\n");
+ 			if (!run_kernel(0, 0)) {
+diff --git a/xnuloader/x1s_recovery_layout.h b/xnuloader/x1s_recovery_layout.h
+new file mode 100644
+index 0000000..1c40c43
+--- /dev/null
++++ b/xnuloader/x1s_recovery_layout.h
+@@ -0,0 +1,109 @@
++/* Jesvi framebuffer port of HakiOS-Recovery-Menu-Updated.html. */
++#ifndef X1S_RECOVERY_LAYOUT_H
++#define X1S_RECOVERY_LAYOUT_H
++#include <stdint.h>
++
++struct recovery_rect { int x, y, w, h; };
++struct recovery_layout {
++	struct recovery_rect row[3], back;
++	int icon_y, heading_y, subtitle_y, scale, radius;
++};
++
++static int
++recovery_layout_make(struct recovery_layout *l, int w, int h)
++{
++	if (w < 320 || h < 500 || w > 32768 || h > 32768 || w >= h)
++		return 0;
++	int inset = w * 6 / 100;
++	int rh = h * 12 / 100;
++	int top = h * 38 / 100;
++	l->scale = w / 320;
++	l->radius = w / 27;
++	l->icon_y = h * 8 / 100;
++	l->heading_y = h * 19 / 100;
++	l->subtitle_y = h * 27 / 100;
++	l->row[0] = (struct recovery_rect){inset, top, w - 2 * inset, rh};
++	l->row[1] = (struct recovery_rect){inset, top + rh, w - 2 * inset, rh};
++	l->row[2] = (struct recovery_rect){inset, top + rh * 2 + h * 7 / 100, w - 2 * inset, rh};
++	l->back = (struct recovery_rect){inset, h * 78 / 100, w - 2 * inset, rh};
++	return 1;
++}
++
++static int
++recovery_contains(struct recovery_rect r, int x, int y)
++{
++	return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
++}
++
++/* Match menu_fill's outer rounded corners, including the shared upper card. */
++static int
++recovery_card_contains(struct recovery_rect r, int radius, int x, int y)
++{
++	if (!recovery_contains(r,x,y))
++		return 0;
++	int px = x - r.x, py = y - r.y;
++	if (px >= r.w/2) px = r.w - 1 - px;
++	if (py >= r.h/2) py = r.h - 1 - py;
++	if (px >= radius || py >= radius)
++		return 1;
++	int dx = radius - px, dy = radius - 1 - py;
++	return dx*dx + dy*dy <= radius*radius;
++}
++
++static int
++recovery_hit(const struct recovery_layout *l, int usb, int x, int y)
++{
++	if (usb)
++		return recovery_card_contains(l->back,l->radius,x,y) ? 0 : -1;
++	struct recovery_rect group = l->row[0];
++	group.h += l->row[1].h;
++	if (recovery_card_contains(group,l->radius,x,y))
++		return y < l->row[1].y ? 0 : 1;
++	if (recovery_card_contains(l->row[2],l->radius,x,y))
++		return 2;
++	return -1;
++}
++
++/* X/Y ranges are inclusive. Orient in normalized space before scaling to
++ * the same logical SCREEN coordinates used by the framebuffer renderer. */
++static int
++recovery_map(uint64_t raw_x, uint64_t raw_y, uint64_t min_x, uint64_t max_x,
++    uint64_t min_y, uint64_t max_y, unsigned orient, int w, int h, int *x, int *y)
++{
++	if (orient > 7 || w < 2 || h < 2 || w > 32768 || h > 32768 ||
++	    max_x <= min_x || max_y <= min_y || max_x - min_x > UINT32_MAX ||
++	    max_y - min_y > UINT32_MAX || raw_x < min_x || raw_x > max_x ||
++	    raw_y < min_y || raw_y > max_y)
++		return 0;
++	uint64_t u = raw_x - min_x, v = raw_y - min_y;
++	uint64_t du = max_x - min_x, dv = max_y - min_y;
++	if (orient & 4) {
++		uint64_t tmp = u;
++		u = v; v = tmp; tmp = du; du = dv; dv = tmp;
++	}
++	if (orient & 1) u = du - u;
++	if (orient & 2) v = dv - v;
++	*x = (int)((u * (w - 1) + du / 2) / du);
++	*y = (int)((v * (h - 1) + dv / 2) / dv);
++	return 1;
++}
++
++struct recovery_gesture { int down, row; };
++
++/* Activation only after release; leaving the original target cancels. */
++static int
++recovery_contact(struct recovery_gesture *g, int active, int row)
++{
++	int action = -1;
++	if (active) {
++		if (!g->down)
++			g->row = row;
++		else if (g->row != row)
++			g->row = -1;
++	} else if (g->down && g->row == row) {
++		action = row;
++	}
++	g->down = active;
++	return action;
++}
++#endif
+diff --git a/xnuloader/x1s_recovery_screen.h b/xnuloader/x1s_recovery_screen.h
+new file mode 100644
+index 0000000..2f9f6ae
+--- /dev/null
++++ b/xnuloader/x1s_recovery_screen.h
+@@ -0,0 +1,164 @@
++/* Included from loader.c after its GOP menu drawing primitives. */
++#include "x1s_recovery_layout.h"
++
++#define RBLUE  0x0a84ff
++#define RWHITE 0xf6f6f8
++#define RGRAY  0xa2a2a9
++#define RCARD  0x202022
++
++static const char *const recovery_title[] = {"Boot iOS", "Boot Logs (USB)", "Restart into TWRP"};
++static const char *const recovery_detail[] = {
++	"Start iOS from this phone.", "Copy boot diagnostics.", "Open your separate recovery."
++};
++
++static void
++recovery_line(int x, int y, int a, int b, int t, uint32_t rgb)
++{
++	int dx = a >= x ? a - x : x - a;
++	int dy = b >= y ? b - y : y - b;
++	int sx = x < a ? 1 : -1, sy = y < b ? 1 : -1, err = dx - dy;
++	for (;;) {
++		menu_fill(x - t / 2, y - t / 2, t, t, rgb, t / 2);
++		if (x == a && y == b) break;
++		int e = 2 * err;
++		if (e > -dy) { err -= dy; x += sx; }
++		if (e < dx) { err += dx; y += sy; }
++	}
++}
++
++static void
++recovery_glyph(int x, int y, int s, int icon, uint32_t bg)
++{
++	int t = s / 10;
++	if (t < 2) t = 2;
++	if (icon == 3) { /* the original HTML hero: outlined device, down arrow, two ports */
++		menu_fill(x + s / 8, y, s * 3 / 4, s, RBLUE, t * 2);
++		menu_fill(x + s / 8 + t, y + t, s * 3 / 4 - 2 * t, s - 2 * t, bg, t);
++		recovery_line(x + s/2, y + 3*s/10, x + s/2, y + 6*s/10, t, RBLUE);
++		recovery_line(x + s/3, y + 5*s/10, x + s/2, y + 6*s/10, t, RBLUE);
++		recovery_line(x + 2*s/3, y + 5*s/10, x + s/2, y + 6*s/10, t, RBLUE);
++		menu_fill(x + 3*s/8, y + 3*s/4, s/4, t, RBLUE, t/2);
++	} else if (icon == 0) { /* storage */
++		menu_fill(x, y+s/5, s, 3*s/5, RBLUE, 2*t);
++		menu_fill(x+t, y+s/5+t, s-2*t, 3*s/5-2*t, bg, t);
++		menu_fill(x+t, y+s/2, s-2*t, t, RBLUE, 0);
++		menu_fill(x+s/4, y+3*s/5, t, t, RBLUE, t/2);
++	} else if (icon == 1) { /* log notebook */
++		menu_fill(x+s/6, y, 2*s/3, s, RBLUE, 2*t);
++		menu_fill(x+s/6+t, y+t, 2*s/3-2*t, s-2*t, bg, t);
++		for (int i = 1; i <= 3; i++)
++			menu_fill(x+s/3, y+i*s/5, s/3, t, RBLUE, 0);
++	} else { /* recovery shield */
++		int px[] = {s/2, 9*s/10, 8*s/10, s/2, s/5, s/10, s/2};
++		int py[] = {0, s/5, 7*s/10, s, 7*s/10, s/5, 0};
++		for (int i = 0; i < 6; i++)
++			recovery_line(x+px[i], y+py[i], x+px[i+1], y+py[i+1], t, RBLUE);
++		recovery_line(x+s/3,y+s/2,x+s/2,y+2*s/3,t,RBLUE);
++		recovery_line(x+s/2,y+2*s/3,x+2*s/3,y+s/3,t,RBLUE);
++	}
++}
++
++/* Use the existing licensed loader font, with proportional spacing rather
++ * than the console's fixed cells. No iOS font or artwork is packaged. */
++static int
++recovery_glyph_width(unsigned char c, int *left)
++{
++	const unsigned char *glyph = menu_font + c*16;
++	unsigned cols = 0;
++	for (int i=0; i<16; i++) cols |= glyph[i];
++	*left = 0;
++	if (!cols) return 4;
++	while (!(cols & 1u)) { cols >>= 1; (*left)++; }
++	int width = 0;
++	for (; cols; cols >>= 1) width++;
++	return width + 2;
++}
++
++static int
++recovery_text_width(const char *s, int scale)
++{
++	int left, width = 0;
++	for (; *s; s++) width += recovery_glyph_width((unsigned char)*s,&left);
++	return width * scale;
++}
++
++static void
++recovery_text(int x, int y, const char *s, int scale, uint32_t rgb)
++{
++	for (; *s; s++) {
++		int left;
++		int width = recovery_glyph_width((unsigned char)*s,&left);
++		char glyph[2] = { *s, 0 };
++		menu_text(x-left*scale,y,glyph,scale,rgb);
++		x += width*scale;
++	}
++}
++
++static void
++recovery_center(int y, const char *s, int scale, uint32_t rgb)
++{
++	recovery_text(((int)SCREEN.width-recovery_text_width(s,scale))/2,y,s,scale,rgb);
++}
++
++static int
++recovery_fit(const char *s, int scale, int width)
++{
++	while (scale > 1 && recovery_text_width(s, scale) > width)
++		scale--;
++	return scale;
++}
++
++static int
++recovery_draw(int selected, const char *banner, int usb, int usb_ok)
++{
++	int w = (int)SCREEN.width, h = (int)SCREEN.height;
++	struct recovery_layout l;
++	if (!recovery_layout_make(&l, w, h)) return 0;
++	int k = l.scale, inset = l.row[0].x, ico = w * 13 / 100;
++	const char *heading = usb ? "Boot Logs (USB)" : "Recovery Menu";
++	menu_fill(0,0,w,h,0,0);
++	recovery_glyph((w-ico)/2,l.icon_y,ico,usb ? 1 : 3,0);
++	recovery_center(l.heading_y,heading,recovery_fit(heading,3*k,w-2*inset),RWHITE);
++	if (usb) {
++		recovery_center(l.subtitle_y, usb_ok ? "Connect to your computer." : "USB could not be started.", k, RGRAY);
++		struct recovery_rect r = l.back;
++		menu_fill(r.x,r.y,r.w,r.h,RCARD,l.radius);
++		recovery_center(r.y+r.h/2-12*k,"Back",recovery_fit("Back",2*k,r.w),RBLUE);
++		if (usb_ok) {
++			recovery_center(h*42/100,"Read-only diagnostics",k,RWHITE);
++			recovery_center(h*47/100,"oem menulog: current boot",k,RGRAY);
++			recovery_center(h*51/100,"oem lastlog: saved boot",k,RGRAY);
++			recovery_center(h*55/100,"Then retrieve with get_staged",k,RGRAY);
++		}
++		recovery_center(h*92/100,"Power: Back",k,RGRAY);
++	} else {
++		recovery_center(l.subtitle_y,"Choose how to start HakiOS or",k,RWHITE);
++		recovery_center(l.subtitle_y+19*k,"view boot diagnostics.",k,RWHITE);
++		recovery_text(inset+w/40,l.row[0].y-21*k,"STARTUP & DIAGNOSTICS",k,RGRAY);
++		recovery_text(inset+w/40,l.row[2].y-21*k,"RESTART & POWER",k,RGRAY);
++		struct recovery_rect r = l.row[0];
++		menu_fill(r.x,r.y,r.w,r.h*2,RCARD,l.radius);
++		r = l.row[2];
++		menu_fill(r.x,r.y,r.w,r.h,RCARD,l.radius);
++		for (int i=0; i<3; i++) {
++			r = l.row[i];
++			int tx=r.x+w*16/100, chevron=r.x+r.w-w*6/100, mid=r.y+r.h/2;
++			uint32_t bg = i==selected ? 0x292e38 : RCARD;
++			if (i==selected) {
++				menu_fill(r.x+2*k,r.y+2*k,r.w-4*k,r.h-4*k,bg,w/35);
++				menu_fill(r.x+4*k,mid-9*k,2*k,18*k,RBLUE,k);
++			}
++			recovery_glyph(r.x+w/21,mid-w/30,w/15,i,bg);
++			recovery_text(tx,mid-21*k,recovery_title[i],recovery_fit(recovery_title[i],2*k,chevron-tx-8*k),RWHITE);
++			recovery_text(tx,mid+3*k,recovery_detail[i],recovery_fit(recovery_detail[i],k,chevron-tx-8*k),RGRAY);
++			recovery_line(chevron,mid-5*k,chevron+5*k,mid,2*k,0x797980);
++			recovery_line(chevron+5*k,mid,chevron,mid+5*k,2*k,0x797980);
++		}
++		menu_fill(l.row[0].x+w*16/100,l.row[1].y,l.row[0].w-w*20/100,k,0x343437,0);
++		if (banner != NULL && *banner)
++			recovery_center(h*85/100,banner,recovery_fit(banner,k,w-2*inset),0xffd60a);
++		recovery_center(h*92/100,"Volume: Move     Power: Select",k,RGRAY);
++	}
++	menu_flush();
++	return 1;
++}
+diff --git a/xnuloader/x1s_recovery_touch.h b/xnuloader/x1s_recovery_touch.h
+new file mode 100644
+index 0000000..d383940
+--- /dev/null
++++ b/xnuloader/x1s_recovery_touch.h
+@@ -0,0 +1,147 @@
++/* Pre-ExitBootServices input. No raw GPIO/I2C/PMIC writes from the loader. */
++#ifndef X1S_RECOVERY_TOUCH
++#define X1S_RECOVERY_TOUCH 1
++#endif
++#ifndef X1S_RECOVERY_ORIENT
++#define X1S_RECOVERY_ORIENT 0
++#endif
++#define RECOVERY_TOUCH_PREFIX "X1S RECOVERY TOUCH v2: "
++#define TOUCH_NOT_READY (EFI_ERROR_BIT | 6)
++#define TOUCH_ACTIVE 1u
++
++struct recovery_abs_mode {
++	uint64_t min_x, min_y, min_z, max_x, max_y, max_z;
++	uint32_t attributes;
++};
++struct recovery_abs_state {
++	uint64_t x, y, z;
++	uint32_t buttons;
++};
++struct recovery_abs {
++	efi_status (EFIAPI *reset)(struct recovery_abs *, uint8_t);
++	efi_status (EFIAPI *get_state)(struct recovery_abs *, struct recovery_abs_state *);
++	void *wait_for_input;
++	struct recovery_abs_mode *mode;
++};
++
++static struct recovery_abs *recovery_pointer;
++static struct recovery_abs_mode recovery_ranges;
++static struct recovery_layout recovery_targets;
++static struct recovery_gesture recovery_finger;
++static uint64_t recovery_last_poll;
++static unsigned recovery_trace_left = 48;
++static int recovery_screen = -1, recovery_ignore, recovery_touch_selected;
++
++static void
++recovery_probe(void)
++{
++	static const efi_guid absolute = {0x8d59d32b,0xc655,0x4ae9,{0x9b,0x15,0xf2,0x59,0x04,0x99,0x2a,0x43}};
++	efi_handle *handles = NULL;
++	uint64_t count = 0, valid = 0;
++	struct recovery_abs *console_pointer = NULL;
++	int quiet = screen_quiet, x, y;
++	screen_quiet = 1;
++	if (!X1S_RECOVERY_TOUCH || !recovery_layout_make(&recovery_targets, SCREEN.width, SCREEN.height)) {
++		print(RECOVERY_TOUCH_PREFIX "disabled; buttons only\n");
++		goto done;
++	}
++	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &absolute, NULL, &count, &handles)) || !handles) {
++		print(RECOVERY_TOUCH_PREFIX "no absolute pointer; buttons only\n");
++		goto done;
++	}
++	for (uint64_t i = 0; i < count; i++) {
++		void *iface = NULL;
++		if (EFI_ERROR(BS->handle_protocol(handles[i], &absolute, &iface)) || !iface)
++			continue;
++		struct recovery_abs *p = iface;
++		if (!p->get_state || !p->mode ||
++		    !recovery_map(p->mode->min_x, p->mode->min_y, p->mode->min_x, p->mode->max_x,
++		                p->mode->min_y, p->mode->max_y, X1S_RECOVERY_ORIENT,
++		                SCREEN.width, SCREEN.height, &x, &y))
++			continue;
++		if (handles[i] == ST->con_in_handle) {
++			console_pointer = p;
++			continue;
++		}
++		if (p == recovery_pointer)
++			continue;
++		valid++;
++		recovery_pointer = p;
++		recovery_ranges = *p->mode;
++	}
++	BS->free_pool(handles);
++	if (!valid && console_pointer) {
++		recovery_pointer = console_pointer;
++		recovery_ranges = *console_pointer->mode;
++		valid = 1;
++	}
++	if (valid != 1) {
++		recovery_pointer = NULL;
++		print(RECOVERY_TOUCH_PREFIX "handles=%d valid=%d; buttons only\n", count, valid);
++		goto done;
++	}
++	print(RECOVERY_TOUCH_PREFIX "ready mode=%s orient=%d range=(%d,%d)..(%d,%d) screen=%dx%d\n",
++	    X1S_RECOVERY_TOUCH == 2 ? "actions" : "probe", (uint64_t)X1S_RECOVERY_ORIENT,
++	    recovery_ranges.min_x, recovery_ranges.min_y, recovery_ranges.max_x, recovery_ranges.max_y,
++	    (uint64_t)SCREEN.width, (uint64_t)SCREEN.height);
++	for (int i=0; i<3; i++) {
++		struct recovery_rect r = recovery_targets.row[i];
++		print(RECOVERY_TOUCH_PREFIX "row=%s rect=%d,%d %dx%d\n", recovery_title[i],
++		    (uint64_t)r.x, (uint64_t)r.y, (uint64_t)r.w, (uint64_t)r.h);
++	}
++done:
++	screen_quiet = quiet;
++}
++
++static int
++recovery_touch_poll(int usb)
++{
++	if (!recovery_pointer) return -1;
++	if (recovery_screen != usb) {
++		/* A key can leave a screen while a finger is still down. Ignore its release. */
++		recovery_ignore = recovery_finger.down || recovery_ignore;
++		recovery_finger = (struct recovery_gesture){0, -1};
++		recovery_screen = usb;
++	}
++	uint64_t now = READ_SYSREG(CNTVCT_EL0);
++	if (now - recovery_last_poll < timer_freq()/100) return -1;
++	recovery_last_poll = now;
++
++	struct recovery_abs_state state;
++	efi_status s = recovery_pointer->get_state(recovery_pointer, &state);
++	if (s == TOUCH_NOT_READY) return -1;
++	int quiet = screen_quiet;
++	if (s != 0) {
++		screen_quiet = 1;
++		print(RECOVERY_TOUCH_PREFIX "GetState=%x; buttons only\n", s);
++		screen_quiet = quiet;
++		recovery_pointer = NULL;
++		return -1;
++	}
++	int active = (state.buttons & TOUCH_ACTIVE) != 0;
++	if (recovery_ignore) {
++		if (!active) recovery_ignore = 0;
++		return -1;
++	}
++	int x, y;
++	int mapped = recovery_map(state.x,state.y,recovery_ranges.min_x,recovery_ranges.max_x,
++	    recovery_ranges.min_y,recovery_ranges.max_y,X1S_RECOVERY_ORIENT,SCREEN.width,SCREEN.height,&x,&y);
++	int row = mapped ? recovery_hit(&recovery_targets,usb,x,y) : -1;
++	const char *label = row < 0 ? "none" : usb ? "Back" : recovery_title[row];
++	if (recovery_finger.down != active && recovery_trace_left) {
++		recovery_trace_left--;
++		screen_quiet = 1;
++		if (mapped)
++			print(RECOVERY_TOUCH_PREFIX "%s raw=%d,%d pixel=%d,%d target=%s\n",
++			    active ? "down" : "up",state.x,state.y,(uint64_t)x,(uint64_t)y,label);
++		else
++			print(RECOVERY_TOUCH_PREFIX "%s raw=%d,%d out-of-range\n",active ? "down" : "up",state.x,state.y);
++		screen_quiet = quiet;
++	}
++	int picked = recovery_contact(&recovery_finger,active,row);
++	if (picked < 0) return -1;
++	screen_quiet = 1;
++	print(RECOVERY_TOUCH_PREFIX "%s %s\n",X1S_RECOVERY_TOUCH == 2 ? "activate" : "would activate",label);
++	screen_quiet = quiet;
++	return X1S_RECOVERY_TOUCH == 2 ? picked : -1;
++}

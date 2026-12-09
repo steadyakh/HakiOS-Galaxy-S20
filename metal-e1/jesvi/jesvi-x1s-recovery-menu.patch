@@ -1,0 +1,436 @@
+diff --git a/tools/x1s/loader_only.py b/tools/x1s/loader_only.py
+new file mode 100644
+index 0000000..0490846
+--- /dev/null
++++ b/tools/x1s/loader_only.py
+@@ -0,0 +1,111 @@
++"""Checked XNUP overlay for pack-boot.py. Does not touch a connected device."""
++import argparse
++import hashlib
++from pathlib import Path
++import struct
++
++MARKER = b'X1S RECOVERY MENU v1: button menu ready'
++ID = slice(576, 608)
++
++
++def require(ok, message):
++    if not ok:
++        raise ValueError(message)
++
++
++def validate_loader(loader):
++    require(len(loader) >= 64 and loader[:2] == b'MZ', 'replacement is not a PE/COFF EFI app')
++    pe = struct.unpack_from('<I', loader, 60)[0]
++    require(pe + 94 <= len(loader) and loader[pe:pe+4] == b'PE\0\0', 'bad PE header')
++    require(struct.unpack_from('<H', loader, pe + 4)[0] == 0xaa64 and
++            struct.unpack_from('<H', loader, pe + 20)[0] >= 70 and
++            struct.unpack_from('<H', loader, pe + 24)[0] == 0x20b and
++            struct.unpack_from('<H', loader, pe + 92)[0] == 10,
++            'replacement is not an AArch64 EFI application')
++    require(MARKER in loader, 'rebuild with X1S_RECOVERY_MENU_TEST=1')
++
++
++def records(slot):
++    require(len(slot) >= 32 and slot[:4] == b'XNUP', 'missing XNUP payload in Mu-Silicium slot')
++    end = 8 + struct.unpack_from('<I', slot, 4)[0]
++    require(32 <= end <= len(slot), 'invalid XNUP size')
++    at, got, seen = 8, [], set()
++    while at + 24 <= end:
++        name, n, reserved = struct.unpack_from('<16sII', slot, at)
++        name = name.split(b'\0', 1)[0]
++        if not name:
++            require(at + 24 == end and not any(slot[at:end]), 'bad XNUP terminator')
++            require(slot[end:] == b'\xff' * (len(slot) - end), 'unknown data follows XNUP inside reserved slot')
++            require(b'loader.efi' in seen and b'usb' not in seen,
++                    'need one loader.efi and a non-USB-mode baseline')
++            return got, slot[at:end]
++        nxt = at + 24 + ((n + 15) & ~15)
++        require(nxt <= end and name not in seen and reserved == 0, 'unexpected XNUP record')
++        seen.add(name)
++        got.append((name, slot[at:nxt]))
++        at = nxt
++    raise ValueError('missing XNUP terminator')
++
++
++def construct(base, loader, layout):
++    validate_loader(loader)
++    hdr, sections, at, max_slot, log_at, part_size = layout
++    require(2048 <= len(base) <= part_size and base[:8] == b'ANDROID!', 'not a raw SM-G981B BOOT file')
++    require(base[-64:-60] != b'AVBf', 'AVB footer present; this mode is limited to the existing unsigned Jesvi layout')
++    h = hdr(base)
++    require(h['ps'] == 2048 and h['ver'] == 2, 'expected Jesvi Android v2, page 2048')
++    require(base[0x898:0x89c] == b'_FVH', 'expected Mu-Silicium firmware volume')
++    pg, k, r, s, rec, dt = sections(h)
++    require(k <= at and at + max_slot <= k + h['ks'] and
++            dt + pg(h['dsz']) <= min(len(base), log_at) and
++            base[dt:dt + 4] == bytes.fromhex('d7b7ab1e') and h['dsz'] >= 4,
++            'unexpected Android sections; use the exact Test 358 packer layout')
++    spans = ((k, h['ks']), (r, h['rs']), (s, h['ss']), (rec, h['rec']), (dt, h['dsz']))
++    def boot_id(img):
++        sha = hashlib.sha1()
++        for off, n in spans:
++            sha.update(img[off:off+n])
++            sha.update(struct.pack('<I', n))
++        return sha.digest().ljust(32, b'\0')
++    require(base[ID] == boot_id(base), 'baseline boot ID differs from this Jesvi packer; stop')
++    old, terminator = records(base[at:at+max_slot])
++    new = []
++    for name, raw in old:
++        if name == b'loader.efi':
++            n = struct.unpack_from('<I', raw, 16)[0]
++            require(n >= 2 and raw[24:26] == b'MZ', 'baseline loader record is not a PE image')
++            raw = raw[:16] + struct.pack('<II', len(loader), 0) + loader + bytes(-len(loader) % 16)
++        new.append(raw)
++    body = b''.join(new) + terminator
++    payload = b'XNUP' + struct.pack('<I', len(body)) + body
++    require(len(payload) <= max_slot, 'replacement overflows reserved XNUP slot')
++    result = bytearray(base)
++    result[at:at+max_slot] = payload.ljust(max_slot, b'\xff')
++    result[ID] = boot_id(result)
++    return bytes(result)
++
++
++def cli(layout):
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument('--replace-loader-in', type=Path, required=True, metavar='BASELINE')
++    p.add_argument('--baseline-sha256', required=True)
++    p.add_argument('--loader', type=Path, required=True)
++    out = p.add_mutually_exclusive_group(required=True)
++    out.add_argument('-o', '--output', type=Path)
++    out.add_argument('--verify-candidate', type=Path)
++    a = p.parse_args()
++    try:
++        base = a.replace_loader_in.read_bytes()
++        require(hashlib.sha256(base).hexdigest() == a.baseline_sha256.lower(),
++                'baseline SHA-256 does not match the independently recorded Test 358 value')
++        candidate = construct(base, a.loader.read_bytes(), layout)
++        if a.verify_candidate:
++            require(a.verify_candidate.read_bytes() == candidate,
++                    'candidate is not the exact loader-only replacement')
++        else:
++            with a.output.open('xb') as f:
++                f.write(candidate)
++        print(f'PASS: only XNUP loader.efi and Android boot ID may differ; '
++              f'{len(candidate)} bytes; sha256 {hashlib.sha256(candidate).hexdigest()}')
++    except (OSError, ValueError, struct.error) as e:
++        p.exit(2, f'pack-boot: {e}\n')
+diff --git a/tools/x1s/pack-boot.py b/tools/x1s/pack-boot.py
+index 1d730d2..05cc180 100644
+--- a/tools/x1s/pack-boot.py
++++ b/tools/x1s/pack-boot.py
+@@ -145,4 +145,8 @@ def main():
+ 
+ 
+ if __name__ == '__main__':
+-    main()
++    if '--replace-loader-in' in sys.argv[1:]:
++        from loader_only import cli
++        cli((hdr, sections, PAYLOAD_AT, PAYLOAD_MAX, LOG_AT, BOOT_PARTITION))
++    else:
++        main()
+diff --git a/tools/x1s/test-loader-only.py b/tools/x1s/test-loader-only.py
+new file mode 100644
+index 0000000..557d6f0
+--- /dev/null
++++ b/tools/x1s/test-loader-only.py
+@@ -0,0 +1,111 @@
++"""Host-only tests for pack-boot.py's Jesvi loader overlay, using synthetic input."""
++import hashlib
++import os
++from pathlib import Path
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++import loader_only as overlay
++
++AT, SLOT = 0x100870, 0x80000
++
++def fake_efi(pad=32):
++    e = bytearray(0x100 + pad)
++    e[:2] = b'MZ'
++    struct.pack_into('<I', e, 60, 0x40)
++    struct.pack_into('<4sH', e, 0x40, b'PE\0\0', 0xaa64)
++    struct.pack_into('<HH', e, 0x54, 0xf0, 0)
++    struct.pack_into('<H', e, 0x58, 0x20b)
++    struct.pack_into('<H', e, 0x9c, 10)
++    e[0xa0:0xa0+len(overlay.MARKER)] = overlay.MARKER
++    return bytes(e)
++
++class LoaderOnly(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.d = Path(self.tmp.name)
++        f = bytearray(0x183000)
++        f[:8] = b'ANDROID!'
++        for at, val in ((8, 0x182000), (36, 2048), (40, 2), (1648, 2048)):
++            struct.pack_into('<I', f, at, val)
++        f[0x898:0x89c] = b'_FVH'
++        f[AT:AT+SLOT] = b'\xff'*SLOT
++        f[0x182800:0x182804] = bytes.fromhex('d7b7ab1e')
++        self.fw = self.d / 'uefi.img'
++        self.fw.write_bytes(f)
++        original = self.d / 'original.efi'
++        original.write_bytes(fake_efi())
++        kernel, root = self.d / 'kernel', self.d / 'root'
++        kernel.write_bytes(b'synthetic kernel')
++        root.write_bytes(b'synthetic root incl. init')
++        self.baseline = self.d / 'baseline.img'
++        self.exec('--uefi', self.fw, '--stock-boot', self.fw, '--loader', original,
++                  '--kernel', kernel, '--root', root, '--rdpart', 'super', '--rdsize', '123',
++                  '--cmdline', '-v fbscale=2 thermal_stop=70', '-o', self.baseline)
++        raw = bytearray(self.baseline.read_bytes())
++        raw[0x1000000:0x1000010] = b'pretend boot log'
++        self.baseline.write_bytes(raw + b'opaque trailer')
++        self.loader = self.d / 'test.efi'
++        test_efi = os.environ.get("X1S_TEST_EFI")
++        self.loader.write_bytes(Path(test_efi).read_bytes() if test_efi else fake_efi(1100))
++        self.out = self.d / 'result.img'
++
++    def exec(self, *args, ok=True):
++        r = subprocess.run([sys.executable, str(HERE/'pack-boot.py'), *map(str, args)],
++                           capture_output=True, text=True)
++        self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
++        return r
++
++    def update(self, *args, ok=True, sha=None):
++        sha = sha or hashlib.sha256(self.baseline.read_bytes()).hexdigest()
++        return self.exec('--replace-loader-in', self.baseline, '--baseline-sha256', sha,
++                         '--loader', self.loader, *args, ok=ok)
++
++    def test_loader_only_and_verify(self):
++        self.update('-o', self.out)
++        self.update('--verify-candidate', self.out)
++        a, b = self.baseline.read_bytes(), self.out.read_bytes()
++        self.assertEqual(len(a), len(b))
++        self.assertEqual(a[:576], b[:576])
++        self.assertEqual(a[608:AT], b[608:AT])
++        self.assertEqual(a[AT+SLOT:], b[AT+SLOT:])
++        old, _ = overlay.records(a[AT:AT+SLOT])
++        new, _ = overlay.records(b[AT:AT+SLOT])
++        self.assertEqual(old[1:], new[1:])
++        self.assertNotEqual(a[576:608], b[576:608])
++        self.update('-o', self.out, ok=False)  # never overwrite
++
++    def test_changed_candidate_tail_rejected(self):
++        self.update('-o', self.out)
++        self.out.write_bytes(self.out.read_bytes()[:-1] + b'!')
++        self.update('--verify-candidate', self.out, ok=False)
++
++    def test_wrong_hash_or_non_menu_efi_rejected(self):
++        self.update('-o', self.out, sha='0'*64, ok=False)
++        self.loader.write_bytes(fake_efi().replace(overlay.MARKER, bytes(len(overlay.MARKER))))
++        self.update('-o', self.out, ok=False)
++        self.assertFalse(self.out.exists())
++
++    def test_payload_overflow_rejected(self):
++        self.loader.write_bytes(fake_efi(SLOT))
++        self.update('-o', self.out, ok=False)
++        self.assertFalse(self.out.exists())
++
++    def test_known_avb_footer_rejected(self):
++        self.baseline.write_bytes(self.baseline.read_bytes() + b'AVBf' + bytes(60))
++        self.update('-o', self.out, ok=False)
++
++    def test_boot_id_does_not_match(self):
++        src = bytearray(self.baseline.read_bytes())
++        src[576] ^= 1
++        self.baseline.write_bytes(src)
++        self.update('-o', self.out, ok=False)
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/xnuloader/build.sh b/xnuloader/build.sh
+index c041079..924c703 100755
+--- a/xnuloader/build.sh
++++ b/xnuloader/build.sh
+@@ -61,7 +61,12 @@ if [ -n "${CELLULAR_CP_BOOT_PREFLIGHT:-}" ] && { [ -z "${CELLULAR_MMIO_PREFLIGHT
+ 	exit 1
+ fi
+ 
+-"$CC" $PCIE_MAP_DEFINE --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
++if [ -n "${X1S_RECOVERY_MENU_TEST:-}" ] && { [ "${X1S_RECOVERY_MENU_TEST}" != 1 ] || [ "${LOG_IN_BOOT:-}" != 1 ] || [ "${FLASH_BOOT_ONLY:-}" != 1 ]; }; then
++	echo 'X1S_RECOVERY_MENU_TEST=1 requires LOG_IN_BOOT=1 and FLASH_BOOT_ONLY=1' >&2
++	exit 1
++fi
++
++"$CC" ${X1S_RECOVERY_MENU_TEST:+-DX1S_RECOVERY_MENU_TEST=1} $PCIE_MAP_DEFINE --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
+   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter ${LOG_IN_BOOT:+-DLOG_IN_BOOT=1} ${FLASH_BOOT_ONLY:+-DFLASH_BOOT_ONLY=1} ${CELLULAR_CP_BOOT_PREFLIGHT:+-DCELLULAR_CP_BOOT_PREFLIGHT=1} ${CELLULAR_CP_GPIO_PREFLIGHT:+-DCELLULAR_CP_GPIO_PREFLIGHT=1} ${CELLULAR_SPI_LOOPBACK:+-DCELLULAR_SPI_LOOPBACK=1} ${CELLULAR_MMIO_PREFLIGHT:+-DCELLULAR_MMIO_PREFLIGHT=1} ${CELLULAR_RESERVE_CP:+-DCELLULAR_RESERVE_CP=1} ${CELLULAR_PREFLIGHT_ONLY:+-DCELLULAR_PREFLIGHT_ONLY=1} ${GIC_V2:+-DGIC_V2=1} ${SUPER_TAIL_START:+-DSUPER_TAIL_START=${SUPER_TAIL_START}ULL} ${SUPER_ROOT_LEN:+-DSUPER_ROOT_LEN=${SUPER_ROOT_LEN}ULL} ${USERDATA_WIN_OFF:+-DUSERDATA_WIN_OFF=${USERDATA_WIN_OFF}ULL -DUSERDATA_WIN_LEN=${USERDATA_WIN_LEN}ULL} -c loader.c -o loader.obj
+ # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)
+ # is in the middle of the phone's largest block of RAM, which XNU needs in one piece.
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index a5e66e2..30b4982 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -4808,6 +4808,13 @@ menu_flush(void)
+ #if __has_include("applelogo.h")
+ #include "applelogo.h"
+ #endif
++#ifndef X1S_RECOVERY_MENU_TEST
++#define X1S_RECOVERY_MENU_TEST 0
++#endif
++#if X1S_RECOVERY_MENU_TEST && !FLASH_BOOT_ONLY
++#error "The x1s recovery menu test requires FLASH_BOOT_ONLY"
++#endif
++
+ static int bootui = 1;
+ #define BOOTUI_KEY_MS   700             /* how long a volume key press is looked for before iOS starts */
+ 
+@@ -4840,7 +4847,17 @@ boot_logo(void)
+ }
+ 
+ enum { MENU_BOOT, MENU_USB, MENU_TWRP, MENU_DOWNLOAD, MENU_REBOOT, MENU_OFF, MENU_COUNT };
+-static const char *const menu_items[MENU_COUNT] = { "Boot iOS", "Log access (USB)", "Restart to TWRP", "Download Mode", "Reboot", "Power off" };
++#if X1S_RECOVERY_MENU_TEST
++#define MENU_VISIBLE_COUNT (MENU_TWRP + 1)
++static const char *const menu_items[MENU_VISIBLE_COUNT] = {
++	"Boot iOS", "Boot logs (USB)", "Restart into TWRP"
++};
++#else
++#define MENU_VISIBLE_COUNT MENU_COUNT
++static const char *const menu_items[MENU_VISIBLE_COUNT] = {
++	"Boot iOS", "Log access (USB)", "Restart to TWRP", "Download Mode", "Reboot", "Power off"
++};
++#endif
+ 
+ #define MENU_TOP        980
+ #define MENU_ROW        230
+@@ -4854,11 +4871,15 @@ menu_draw(int selected, const char *banner, int countdown)
+ 
+ 	menu_fill(0, 0, w, (int)SCREEN.height, 0x000000, 0);
+ 	menu_text_center(300, "JesviOS", 10, 0xffffff);
++	#if X1S_RECOVERY_MENU_TEST
++	menu_text_center(500, "Recovery Utilities", 4, 0x8e8e93);
++#else
+ 	menu_text_center(500, "Galaxy S20  -  iOS 16.5", 3, 0x8e8e93);
++#endif
+ 	if (banner != NULL && banner[0] != 0) {
+ 		menu_text_center(640, banner, 3, 0xffd60a);
+ 	}
+-	for (int i = 0; i < MENU_COUNT; i++) {
++	for (int i = 0; i < MENU_VISIBLE_COUNT; i++) {
+ 		int y = MENU_TOP + i * MENU_ROW, x = 90;
+ 
+ 		menu_fill(x, y, w - 2 * x, MENU_ROW - 40, i == selected ? 0x0a84ff : 0x1c1c1e, 48);
+@@ -4877,7 +4898,7 @@ menu_draw(int selected, const char *banner, int countdown)
+ 			line[n++] = tail[i];
+ 		}
+ 		line[n] = 0;
+-		menu_text_center(MENU_TOP + MENU_COUNT * MENU_ROW + 60, line, 3, 0x8e8e93);
++		menu_text_center(MENU_TOP + MENU_VISIBLE_COUNT * MENU_ROW + 60, line, 3, 0x8e8e93);
+ 	}
+ 	menu_text_center((int)SCREEN.height - 360, "Volume Up / Down: move", 3, 0x8e8e93);
+ 	menu_text_center((int)SCREEN.height - 290, "Power: select", 3, 0x8e8e93);
+@@ -4941,9 +4962,9 @@ menu_choose(const char *banner, int wait)
+ 		}
+ 		touched = 1;
+ 		if (k == 'u') {
+-			selected = (selected + MENU_COUNT - 1) % MENU_COUNT;
++			selected = (selected + MENU_VISIBLE_COUNT - 1) % MENU_VISIBLE_COUNT;
+ 		} else if (k == 'd') {
+-			selected = (selected + 1) % MENU_COUNT;
++			selected = (selected + 1) % MENU_VISIBLE_COUNT;
+ 		} else if (k == 's') {
+ 			return selected;
+ 		}
+@@ -5369,8 +5390,15 @@ log_access(void)
+ 		return 0;
+ 	}
+ 	/* (the last log is read from the flash when the host asks for it: oem lastlog) */
++#if X1S_RECOVERY_MENU_TEST
++	staged_len = 0;
++	print("X1S RECOVERY MENU v1: USB log access (read-only)\n");
++	menu_status("Boot logs (USB)", "Connect USB to your computer", "oem menulog: this loader session",
++	    "oem lastlog: previous saved boot", "Then retrieve with get_staged");
++#else
+ 	menu_status("Log access (USB)", "Connect the phone to the Mac, then:", "./x1slte.sh ulog    the last log",
+ 	    "./x1slte.sh uflash  a new build", "./x1slte.sh uboot   boot iOS");
++#endif
+ 	ufn_leave = 0;
+ 	usb_boot_asked = 0;
+ 	while (!ufn_leave && !usb_boot_asked) {
+@@ -5395,7 +5423,25 @@ log_access(void)
+ 		}
+ 		memcpy(cmd, usb_rx_buf, (size_t)n);
+ 		cmd[n] = 0;
++#if X1S_RECOVERY_MENU_TEST
++		/* Do not delegate writes, arbitrary reads, downloads, boot or reboot to fastboot. */
++		if (str_eq(cmd, "oem menulog")) {
++			staged_data = log_buf;
++			staged_len = log_len;
++			fb_reply(staged_len ? "OKAY" : "FAIL", "");
++		} else if (str_eq(cmd, "oem lastlog")) {
++			staged_len = 0;
++			fb_reply(stage_last_log() ? "OKAY" : "FAIL", "");
++		} else if (str_eq(cmd, "upload") && staged_len != 0) {
++			fb_command(cmd);
++		} else if (str_eq(cmd, "getvar:product") || str_eq(cmd, "getvar:version")) {
++			fb_command(cmd);
++		} else {
++			fb_reply("FAIL", "x1s recovery: read-only log access");
++		}
++#else
+ 		fb_command(cmd);
++#endif
+ 	}
+ 	return usb_boot_asked;
+ }
+@@ -5457,6 +5503,9 @@ y2s_menu_loop(void)
+ 	int wait = 3, first = 1;
+ 
+ 	misc_keep_recovery();
++#if X1S_RECOVERY_MENU_TEST
++	print("X1S RECOVERY MENU v1: button menu ready\n");
++#endif
+ 
+ 	for (;;) {
+ 		int choice;
+@@ -5471,6 +5520,8 @@ y2s_menu_loop(void)
+ 			choice = MENU_USB;
+ 			wait = 0;
+ 			banner = "the kernel asked for Log access";
++		} else if (X1S_RECOVERY_MENU_TEST) {
++			choice = menu_choose(banner, 0);    /* physical selection only, no default countdown */
+ 		} else if (bootui && first) {
+ 			choice = bootui_choose();
+ 		} else {
+@@ -5499,6 +5550,9 @@ y2s_menu_loop(void)
+ 				menu_flush();
+ 			}
+ 			log_len = 0;
++#if X1S_RECOVERY_MENU_TEST
++			print("X1S RECOVERY MENU v1: Boot iOS\n");
++#endif
+ 			print("== XNULOADER run (menu) ==\n");
+ 			if (!run_kernel(0, 0)) {
+ 				flush_log();            /* (why, from this loader's own lines, for Log access) */
+@@ -5509,7 +5563,8 @@ y2s_menu_loop(void)
+ 			console_suspect = 1;            /* (the firmware's console after a run: see put_char) */
+ 		} else if (choice == MENU_TWRP) {
+ 			/* the same as "oem recovery-mode": a reboot reason for S-Boot, nothing written to the flash */
+-			menu_status("Restart to TWRP", "Restarting into recovery (TWRP)", NULL, NULL, NULL);
++			menu_status(X1S_RECOVERY_MENU_TEST ? "Restart into TWRP" : "Restart to TWRP",
++			    "Restarting into recovery (TWRP)", NULL, NULL, NULL);
+ 			reboot_recovery();
+ 		} else if (choice == MENU_DOWNLOAD) {
+ 			menu_status("Download Mode", "Rebooting into Samsung's Download Mode", NULL, NULL, NULL);
+@@ -6287,6 +6342,13 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	if (PLAT != &platform_y2s) {
+ 		screen_quiet = 0;       /* (QEMU and the rest: as before) */
+ 	}
++#if X1S_RECOVERY_MENU_TEST
++	/* The verified packer rejects usb-mode payloads; never expose the generic command loop. */
++	if (have_payload && pi.usb_mode) {
++		print("X1S RECOVERY MENU v1: refusing usb-mode payload\n");
++		return (1ULL << 63) | 3; /* EFI_UNSUPPORTED */
++	}
++#endif
+ 	if (have_payload && pi.usb_mode && usb_start()) {
+ 		flush_log();
+ 		usb_command_loop();
