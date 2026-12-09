@@ -1,19 +1,8 @@
 diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
-index 8940d99..1202333 100644
+index 51f7263..9aa3ff7 100644
 --- a/userland/src/redwoodmetal.m
 +++ b/userland/src/redwoodmetal.m
-@@ -83,8 +83,8 @@
-  * What is NOT here, and is not pretended: heaps, blit encoders, events, multisample
-  * resolve, and the rectangle half of a viewport -- the rest of docs/metal.md 10.8.
-  *
-- * Every sentence this file writes is a record in mali2metal's channel (m2m.h, /dev/m2m), which
-- * carries the PROCESS it was written by: a driver is a library, four or five Metal clients are
-+ * Normal driver messages use mali2metal's channel (m2m.h, /dev/m2m), which
-+ * carries the PROCESS they were written by: a driver is a library, four or five Metal clients are
-  * alive in one boot of this port, and a refusal nobody can attribute is half a refusal.
-  */
- 
-@@ -95,6 +95,10 @@
+@@ -96,6 +96,10 @@
  #include <IOKit/IOKitLib.h>
  #include <dlfcn.h>
  #include <mach/mach.h>
@@ -24,7 +13,7 @@ index 8940d99..1202333 100644
  #include <mach/thread_status.h>
  #include <sys/resource.h>
  #include <notify.h>
-@@ -549,6 +553,75 @@ static struct {
+@@ -552,6 +556,75 @@ static struct {
  	int (*texture_mipmaps)(struct rwa_texture *, char *, size_t);
  } mesa;
  
@@ -100,27 +89,50 @@ index 8940d99..1202333 100644
  /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
   * no library worth loading, and the device object still has to exist. */
  static bool
-@@ -560,12 +633,21 @@ mesa_available(void)
+@@ -563,30 +636,43 @@ mesa_available(void)
  		return mesa.handle != NULL;
  	}
  	tried = true;
--	mesa.handle = dlopen("/redwood/lib/libredwoodair.dylib", RTLD_NOW);
 +	const char *proc = getprogname();
 +	if (!proc)
 +		proc = "unknown";
-+	static const char air_path[] = "/redwood/lib/libredwoodair.dylib";
-+	fprintf(stderr, "RWA AIR LOAD v1 proc=%s pid=%ld status=opening requested=%s\n",
-+	        proc, (long)getpid(), air_path);
-+	mesa.handle = dlopen(air_path, RTLD_NOW);
++	const char *requested = "/redwood/lib/libredwoodair.dylib";
++	char beside[1024];
+ 	/* A copy of the library beside this driver's own executable wins: that is how a newer
+ 	 * driver is tried in one process from a writable place (libredwood-metalon) while
+ 	 * /redwood and /System stay as they are. The system bundle has no such copy. */
+ 	Dl_info self;
+ 	if (dladdr((const void *)mesa_available, &self) != 0 && self.dli_fname != NULL &&
+ 	    strncmp(self.dli_fname, "/System/", 8) != 0) {
+-		char beside[1024];
+ 		const char *slash = strrchr(self.dli_fname, '/');
+ 		if (slash != NULL && (size_t)(slash - self.dli_fname) + 24 < sizeof(beside)) {
+ 			snprintf(beside, sizeof(beside), "%.*s/libredwoodair.dylib",
+ 				 (int)(slash - self.dli_fname), self.dli_fname);
++			fprintf(stderr, "RWA AIR LOAD v1 proc=%s pid=%ld status=opening requested=%s\n",
++			        proc, (long)getpid(), beside);
+ 			mesa.handle = dlopen(beside, RTLD_NOW);
+ 			if (mesa.handle != NULL) {
++				requested = beside;
+ 				m2m_log('I', "DEV", "compiler library from %s\n", beside);
+ 			}
+ 		}
+ 	}
+-	if (mesa.handle == NULL)
++	if (mesa.handle == NULL) {
++		fprintf(stderr, "RWA AIR LOAD v1 proc=%s pid=%ld status=opening requested=%s\n",
++		        proc, (long)getpid(), requested);
+ 		mesa.handle = dlopen("/redwood/lib/libredwoodair.dylib", RTLD_NOW);
++	}
  	if (mesa.handle == NULL) {
  		m2m_log('E', "DEV", "no compiler library: %s\n", dlerror());
-+		rw_air_load_trace(proc, air_path, NULL, false);
++		rw_air_load_trace(proc, requested, NULL, false);
  		return false;
  	}
 -	*(void **)&mesa.device_open = dlsym(mesa.handle, "rwa_device_open");
 +	void *air_open = dlsym(mesa.handle, "rwa_device_open");
 +	*(void **)&mesa.device_open = air_open;
-+	rw_air_load_trace(proc, air_path, air_open, true);
++	rw_air_load_trace(proc, requested, air_open, true);
  	*(void **)&mesa.device_close = dlsym(mesa.handle, "rwa_device_close");
  	*(void **)&mesa.device_name = dlsym(mesa.handle, "rwa_device_name");
  	*(void **)&mesa.buffer_create = dlsym(mesa.handle, "rwa_buffer_create");
