@@ -1,0 +1,452 @@
+--- a/xnu/files/bsd/dev/redwood_exynos_sound.c
++++ b/xnu/files/bsd/dev/redwood_exynos_sound.c
+@@ -518,6 +518,9 @@
+ 	return amp_unlock(a, false);
+ }
+ 
++/* The x1s playback mode is never inherited by the unflagged LTE path. */
++static bool x1s_playback, x1s_amp_io_fault;
++
+ static const char *
+ amp_bad(struct amp *a, const char *what)
+ {
+@@ -589,9 +592,21 @@
+ 	amp_update(a, L41_AMP_DIG_VOL_CTRL, 0x7ff << 3, L41_VOL_MUTE << 3);
+ 	amp_update(a, L41_SP_ENABLES, 1U << 16, 1U << 16);
+ 
+-	amp_read(a, L41_SP_FORMAT, &fmt);
+-	amp_read(a, L41_SP_FRAME_RX_SLOT, &slot);
+-	amp_read(a, L41_AMP_DIG_VOL_CTRL, &vol);
++	if (x1s_playback) {
++		uint32_t global = 0;
++
++		if (!amp_read(a, L41_PWR_CTRL1, &global) || (global & 1) ||
++		    !amp_read(a, L41_SP_FORMAT, &fmt) || (fmt >> 24) != 32 ||
++		    !amp_read(a, L41_SP_FRAME_RX_SLOT, &slot) || (slot & 0x3f) != a->slot ||
++		    !amp_read(a, L41_AMP_DIG_VOL_CTRL, &vol) || ((vol >> 3) & 0x7ff) != L41_VOL_MUTE) {
++			amp_bad(a, "x1s clock/slot/mute readback did not match");
++			return false;
++		}
++	} else {
++		amp_read(a, L41_SP_FORMAT, &fmt);
++		amp_read(a, L41_SP_FRAME_RX_SLOT, &slot);
++		amp_read(a, L41_AMP_DIG_VOL_CTRL, &vol);
++	}
+ 	amp_read(a, L41_AMP_GAIN_CTRL, &gain);
+ 	amp_read(a, L41_PWR_CTRL2, &pwr2);
+ 	amp_read(a, L41_PLL_CLK_CTRL, &pll);
+@@ -639,8 +654,19 @@
+ 		if (reg == amps_volume_reg[i] || !amps[i].present) {
+ 			continue;
+ 		}
+-		amps_volume_reg[i] = reg;
+-		amp_update(&amps[i], L41_AMP_DIG_VOL_CTRL, 0x7ff << 3, reg << 3);
++		if (x1s_playback) {
++			uint32_t readback = 0;
++
++			if (!amp_update(&amps[i], L41_AMP_DIG_VOL_CTRL, 0x7ff << 3, reg << 3) ||
++			    !amp_read(&amps[i], L41_AMP_DIG_VOL_CTRL, &readback) || ((readback >> 3) & 0x7ff) != reg) {
++				x1s_amp_io_fault = true;
++				return;
++			}
++			amps_volume_reg[i] = reg;
++		} else {
++			amps_volume_reg[i] = reg;
++			amp_update(&amps[i], L41_AMP_DIG_VOL_CTRL, 0x7ff << 3, reg << 3);
++		}
+ 	}
+ }
+ 
+@@ -782,8 +808,18 @@
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		amps[i].present = false;
+ 	}
+-	amps_supply(report, sizeof(report));
+-	snd_log("snd: %s\n", report);
++	if (x1s_playback) {
++		uint8_t va = 0;
++
++		/* Use the board's regulator policy. Do not change its PMIC registers. */
++		if (redwood_spmic_read(1, SPMIC_LDO4S_CTRL, &va) != 0 || (va & 0xc0) != 0xc0) {
++			snd_log("snd-x1s: amplifier supply is not already available\n");
++			return false;
++		}
++	} else {
++		amps_supply(report, sizeof(report));
++		snd_log("snd: %s\n", report);
++	}
+ 
+ 	gpb2 = redwood_gpio_bank(REDWOOD_PINCTRL_PERIC1, PINCTRL_PERIC1_GPB2);
+ 	amp_bus.bank = redwood_gpio_bank(REDWOOD_PINCTRL_PERIC0, PINCTRL_PERIC0_GPP4);
+@@ -1234,6 +1270,9 @@
+ 	fed_frames += i;
+ 	silent_frames += n - i;
+ 	bzero(chunk + 2 * i, (n - i) * 4);
++	if (x1s_playback && !amps_on) {
++		bzero(chunk, n * 4);
++	}
+ 	redwood_guard_process(chunk, n);
+ 	if (take != 0 && redwood_audio_recording_fed()) {
+ 		redwood_audio_record_fed(chunk, take);
+@@ -3233,6 +3272,22 @@
+ 	return true;
+ }
+ 
++static bool x1s_probe_delta(uint32_t before, uint32_t after, uint64_t us, uint32_t *frames);
++
++static void
++x1s_detach(const char *reason)
++{
++	redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
++	if (amps_on) {
++		amps_down();
++	}
++	amps_on = false;
++	faulted = true;
++	sound_ready = false;
++	redwood_audio_set_sink("no output (x1s latched off)", NULL);
++	snd_log("snd-x1s: %s; playback latched off\n", reason);
++}
++
+ static void
+ sound_thread(__unused void *parameter, __unused wait_result_t result)
+ {
+@@ -3241,69 +3296,80 @@
+ 	uint32_t last_pos, generation = 0, below = 0;
+ 	unsigned start_recoveries = 0;
+ 	bool muted = false, decided = false, stall_told = false;
+-	uint64_t stall_since = 0;
+-
+-	if (!aud_power_on() || !aud_clocks()) {
+-		return;
+-	}
+-	if (snd_calliope != 0 && !calliope_armed()) {
+-		snd_calliope = 0;
+-		snd_rdma = 3;
+-	}
+-	if (snd_calliope != 0) {
++	uint64_t stall_since = 0, last_sample_us = 0;
++	uint32_t last_raw = 0;
++
++	if (!x1s_playback) {
++		if (!aud_power_on() || !aud_clocks()) {
++			return;
++		}
++		if (snd_calliope != 0 && !calliope_armed()) {
++			snd_calliope = 0;
++			snd_rdma = 3;
++		}
++		if (snd_calliope != 0) {
++			/*
++			 * The firmware is in the system image's /fw, which is the root only once init has switched to iOS's volume (the
++			 * small image is the root before): wait until the file is there (120 s at most), unless the small image has it.
++			 */
++			{
++				uint64_t sz = 0;
++				unsigned waited = 0;
++				bool there = redwood_image_file("fw", "calliope_dram_2.bin", &sz, NULL) != NULL;
++
++				while (!there && waited++ < 240) {
++					vnode_t vn = NULLVP;
++
++					if (rootvnode != NULLVP && vnode_lookup("/fw/calliope_dram_2.bin", 0, &vn, vfs_context_kernel()) == 0) {
++						vnode_put(vn);
++						there = true;
++						break;
++					}
++					delay_for_interval(500, NSEC_PER_MSEC);
++				}
++				snd_log("snd: calliope: the firmware is %s (after %u ms)\n", there ? "there" : "NOT there after 120 s",
++				    waited * 500);
++			}
++			calliope_boot();                /* stage 1 of Samsung's way: the DSP firmware; no bypass playback this run */
++			if (snd_calliope < 2) {
++				return;
++			}
++		}
++		abox_route();
++		amps_ok = amps_bring_up();      /* (their setup needs no clock; their power-up does) */
+ 		/*
+-		 * The firmware is in the system image's /fw, which is the root only once init has switched to iOS's volume (the
+-		 * small image is the root before): wait until the file is there (120 s at most), unless the small image has it.
++		 * At boot about half the bring-ups fail ("does not answer" / "OTP_BOOT_DONE never came") and the same code a
++		 * minute later always works (B, 2026-11-06, snd.prep x3 on a running phone): try again, a little later each time.
+ 		 */
+-		{
+-			uint64_t sz = 0;
+-			unsigned waited = 0;
+-			bool there = redwood_image_file("fw", "calliope_dram_2.bin", &sz, NULL) != NULL;
+-
+-			while (!there && waited++ < 240) {
+-				vnode_t vn = NULLVP;
+-
+-				if (rootvnode != NULLVP && vnode_lookup("/fw/calliope_dram_2.bin", 0, &vn, vfs_context_kernel()) == 0) {
+-					vnode_put(vn);
+-					there = true;
+-					break;
+-				}
+-				delay_for_interval(500, NSEC_PER_MSEC);
+-			}
+-			snd_log("snd: calliope: the firmware is %s (after %u ms)\n", there ? "there" : "NOT there after 120 s",
+-			    waited * 500);
+-		}
+-		calliope_boot();                /* stage 1 of Samsung's way: the DSP firmware; no bypass playback this run */
+-		if (snd_calliope < 2) {
+-			return;
+-		}
+-	}
+-	abox_route();
+-	amps_ok = amps_bring_up();      /* (their setup needs no clock; their power-up does) */
+-	/*
+-	 * At boot about half the bring-ups fail ("does not answer" / "OTP_BOOT_DONE never came") and the same code a
+-	 * minute later always works (B, 2026-11-06, snd.prep x3 on a running phone): try again, a little later each time.
+-	 */
+-	for (unsigned tries = 1; (!amps[0].present || !amps[1].present) && tries <= 6; tries++) {
+-		IOSleep(250 * tries);
+-		amps_ok = amps_bring_up();
+-		snd_log("snd: amplifiers, try %u: left %s, right %s\n", tries + 1, amps[0].present ? "ok" : "missing",
+-		    amps[1].present ? "ok" : "missing");
+-	}
+-	if (snd_calliope >= 2) {
+-		if (!calliope_play()) {
+-			return;
+-		}
+-	} else {
+-		abox_start();
++		for (unsigned tries = 1; (!amps[0].present || !amps[1].present) && tries <= 6; tries++) {
++			IOSleep(250 * tries);
++			amps_ok = amps_bring_up();
++			snd_log("snd: amplifiers, try %u: left %s, right %s\n", tries + 1, amps[0].present ? "ok" : "missing",
++			    amps[1].present ? "ok" : "missing");
++		}
++		if (snd_calliope >= 2) {
++			if (!calliope_play()) {
++				return;
++			}
++		} else {
++			abox_start();
++		}
+ 	}
+ 	/* frames are counted on from where the DMA is now, in the ring's terms: ring index = count % BUF_FRAMES */
+ 	t0 = now_us();
+-	last_pos = dma_position(NULL);
++	last_pos = dma_position(x1s_playback ? &last_raw : NULL);
++	last_sample_us = t0;
+ 	base = written = last_pos;
+ 	redwood_guard_configure(true, snd_gain);
+ 	redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+-	redwood_audio_set_sink("the S20+'s speakers (ABOX UAIF2, CS35L41 x2)", exynos_sink);
++	if (x1s_playback) {
++		/* The preflight already proved real ring progress on this boot. */
++		decided = true;
++		use_status = true;
++		muted = true;                 /* wait for fresh iOS volume state */
++	}
++	redwood_audio_set_sink(x1s_playback ? "the guarded x1s CS35L41 speakers" :
++	    "the S20+'s speakers (ABOX UAIF2, CS35L41 x2)", exynos_sink);
+ 	sound_ready = true;
+ 	if (snd_tone != 0) {
+ 		tone_left = snd_tone * 48;
+@@ -3314,7 +3380,25 @@
+ 
+ 	for (;;) {
+ 		uint64_t now = now_us(), by_time = (now - t0) * REDWOOD_AUDIO_RATE / 1000000;
+-		uint32_t pos = dma_position(NULL), delta = (pos + BUF_FRAMES - last_pos) % BUF_FRAMES;
++		uint32_t raw = 0, pos = dma_position(x1s_playback ? &raw : NULL);
++		uint32_t delta = (pos + BUF_FRAMES - last_pos) % BUF_FRAMES;
++
++		if (x1s_playback) {
++			/* Real and time-bounded pointer samples only, never a guessed clock position. */
++			if (!x1s_probe_delta(last_raw, raw, now - last_sample_us, &delta)) {
++				delta = 0;
++				if (stall_since == 0) {
++					stall_since = now;
++				} else if (now - stall_since >= 100000) {
++					x1s_detach("DMA progress not proved for 100 ms");
++					return;
++				}
++			} else {
++				stall_since = 0;
++			}
++			last_raw = raw;
++			last_sample_us = now;
++		}
+ 
+ 		if (OSCompareAndSwap(1, 0, &amp_recovery_requested)) {
+ 			uint32_t status = 0;
+@@ -3337,7 +3421,7 @@
+ 		}
+ 		last_pos = pos;
+ 		status_consumed += delta;
+-		if (amps_on && use_status && delta == 0) {
++		if (!x1s_playback && amps_on && use_status && delta == 0) {
+ 			if (stall_since == 0) {
+ 				stall_since = now;
+ 			} else if (now - stall_since >= 200000 && !stall_told) {
+@@ -3345,7 +3429,7 @@
+ 				dma_stalls++;
+ 				snd_log("snd: playback DMA stalled at %u for 200 ms\n", pos);
+ 			}
+-		} else {
++		} else if (!x1s_playback) {
+ 			stall_since = 0;
+ 			stall_told = false;
+ 		}
+@@ -3386,14 +3470,18 @@
+ 				below = b;
+ 				muted = m;
+ 			}
+-			if (sound && !muted && !amps_on) {
++			if (sound && !muted && !amps_on && (!x1s_playback || delta != 0)) {
+ 				amps_on = amps_up();
+ 				if (!amps_on) {
+ 					faulted = true;
+ 					amps_down();
+ 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
++					if (x1s_playback) {
++						x1s_detach("amplifier startup failed");
++						return;
++					}
+ 					/* Retry only an answered, fault-free PUP timeout, at most twice per boot. */
+-					if (amp_start_retryable && start_recoveries < 2) {
++					if (!x1s_playback && amp_start_retryable && start_recoveries < 2) {
+ 						start_recoveries++;
+ 						(void)OSCompareAndSwap(0, 1, &amp_recovery_requested);
+ 						snd_log("snd: amplifier startup recovery %u/2 queued\n", start_recoveries);
+@@ -3422,9 +3510,13 @@
+ 				uint32_t total = snd_below + (tone_left != 0 ? 0 : below);
+ 
+ 				amps_volume(total, false);
++				if (x1s_playback && x1s_amp_io_fault) {
++					x1s_detach("amplifier attenuation readback failed");
++					return;
++				}
+ 				redwood_guard_attenuation(total);
+-				if (now - checked_at >= 500000) {
+-					uint32_t f = amps_faults();
++				if (now - checked_at >= (x1s_playback ? 100000 : 500000)) {
++					uint32_t f = x1s_playback ? (amps_answer() ? 0U : 1U) : amps_faults();
+ 
+ 					checked_at = now;
+ 					if (f != 0) {
+@@ -3432,8 +3524,12 @@
+ 						amps_on = false;
+ 						faulted = true;
+ 						redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
++						if (x1s_playback) {
++							x1s_detach("amplifier fault or status unavailable");
++							return;
++						}
+ 						/* self-check: reset and set up again, at most 3 times a boot (a real short stays off) */
+-						if (heal_amp_fault < 3) {
++						if (!x1s_playback && heal_amp_fault < 3) {
+ 							heal_amp_fault++;
+ 							(void)OSCompareAndSwap(0, 1, &amp_recovery_requested);
+ 							snd_log("snd: AMPLIFIER FAULT %#x: recovery %u/3 queued\n", f, heal_amp_fault);
+@@ -3446,6 +3542,10 @@
+ 				}
+ 			}
+ 		}
++		if (x1s_playback && x1s_amp_io_fault) {
++			x1s_detach("amplifier mute readback failed");
++			return;
++		}
+ 		/* iOS's samples to the DMA (after the amplifiers: see above) */
+ 		consumed = base + (use_status ? status_consumed : by_time);
+ 		if (written < consumed) {
+@@ -3468,7 +3568,7 @@
+ 			    "%llu ms in all\n", ios_frames, fed_frames, silent_frames, (uint32_t)underruns, pos,
+ 			    use_status ? "followed" : "by the clock", quiet_spells, quiet_us / 1000);
+ 		}
+-		if (decided && !amps_on && tone_left == 0 &&
++		if (!x1s_playback && decided && !amps_on && tone_left == 0 &&
+ 		    (last_sound_us == 0 || now - last_sound_us >= QUIET_OFF_US)) {
+ 			uint64_t began = now_us(), heard = last_sound_us;
+ 
+@@ -3653,7 +3753,7 @@
+ 		RDMA_CTRL0, RDMA_BUF_STR, RDMA_BUF_END, RDMA_BUF_OFFSET, RDMA_STR_POINT
+ 	};
+ 	uint32_t saved[sizeof(offsets) / sizeof(offsets[0])];
+-	uint32_t prev, raw, frames = 0, total = 0, steps = 0, wifi_mode = 0, mode = 0;
++	uint32_t prev, raw, frames = 0, total = 0, steps = 0, wifi_mode = 0, mode = 0, speaker = 0;
+ 	uint64_t phys, ring, then, now;
+ 	vm_offset_t unused_virt;
+ 	size_t size;
+@@ -3661,6 +3761,7 @@
+ 	int16_t *silence;
+ 
+ 	PE_parse_boot_argn("snd_x1s_probe", &mode, sizeof(mode));
++	PE_parse_boot_argn("snd_x1s_speaker", &speaker, sizeof(speaker));
+ 	PE_parse_boot_argn("wifi_pcie", &wifi_mode, sizeof(wifi_mode));
+ 	if (wifi_mode != 0 || redwood_wifi_dma_pool(&phys, &unused_virt, &size) < 0 ||
+ 	    !x1s_probe_ring(phys, (uint64_t)size, &ring)) {
+@@ -3725,6 +3826,36 @@
+ 		prev = raw;
+ 		then = now;
+ 	}
++	if (speaker == 1 && steps >= 2) {
++		/* Do not allow bulk debug pokes, a test tone, gain knobs, DSP boot or mic. */
++		x1s_playback = true;
++		pmu = p;
++		abox = regs;
++		buf = silence;
++		buf_phys = ring;
++		snd_samsung = 1;
++		snd_below = 42 * 8;
++		snd_gain = 0;
++		snd_tone = 0;
++		snd_calliope = 0;
++		started = true;
++		redwood_guard_configure(true, 0);
++		redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
++		amps_ok = amps_bring_up() && amps_answer();
++		if (amps_ok) {
++			snd_log("snd-x1s: live RDMA validated; guarded PCM speaker sink armed\n");
++			sound_thread(NULL, THREAD_AWAKENED);
++		} else {
++			snd_log("snd-x1s: amplifier validation failed; playback remains off\n");
++		}
++		/* Reset physically even if the ordinary I2C power-down was not acknowledged. */
++		if (gpb2 != NULL) {
++			for (unsigned i = 0; i < 2; i++) {
++				redwood_gpio_set(gpb2, amps[i].reset_pin, 0);
++			}
++		}
++		started = false;
++	}
+ 	x1s_probe_stop(regs);
+ 	/* Never replace addresses under a live DMA engine. Even on a stop failure,
+ 	 * the device can at most fetch silence from the still-reserved probe ring. */
+@@ -3756,13 +3887,16 @@
+ 	size_t pool_size;
+ 	thread_t thread;
+ 
+-	uint32_t probe_mode = 0;
++	uint32_t probe_mode = 0, speaker_mode = 0;
+ 
+ 	/* Branch before legacy boot cleanup, watchdog, debug commands or devices. */
+-	if (PE_parse_boot_argn("snd_x1s_probe", &probe_mode, sizeof(probe_mode)) && probe_mode != 0) {
++	PE_parse_boot_argn("snd_x1s_probe", &probe_mode, sizeof(probe_mode));
++	PE_parse_boot_argn("snd_x1s_speaker", &speaker_mode, sizeof(speaker_mode));
++	if (probe_mode != 0 || speaker_mode != 0) {
+ 		PE_parse_boot_argn("snd", &on, sizeof(on));
+-		if (on != 0 || probe_mode > 2) {
+-			snd_log("snd-x1s: skip; choose probe mode 1 or 2 without snd\n");
++		if (on != 0 || probe_mode > 2 || speaker_mode > 1 ||
++		    (speaker_mode != 0 && probe_mode != 2)) {
++			snd_log("snd-x1s: skip; choose probe mode 1 or 2 without snd; speaker needs mode 2\n");
+ 		} else if (kernel_thread_start_priority(x1s_probe_thread, NULL, 60, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+ 		} else {
+@@ -3879,6 +4013,11 @@
+ redwood_exynos_sound_quiesce(void)
+ {
+ 	if (x1s_probe_active != NULL) {
++		if (x1s_playback && gpb2 != NULL) {
++			for (unsigned i = 0; i < 2; i++) {
++				redwood_gpio_set(gpb2, amps[i].reset_pin, 0);
++			}
++		}
+ 		x1s_probe_stop(x1s_probe_active);
+ 		return;
+ 	}
