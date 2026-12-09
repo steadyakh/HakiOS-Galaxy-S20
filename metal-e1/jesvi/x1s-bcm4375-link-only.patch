@@ -1,0 +1,556 @@
+diff --git a/xnu/files/bsd/dev/redwood_exynos_pcie.c b/xnu/files/bsd/dev/redwood_exynos_pcie.c
+--- a/xnu/files/bsd/dev/redwood_exynos_pcie.c
++++ b/xnu/files/bsd/dev/redwood_exynos_pcie.c
+@@ -1,80 +1,33 @@
+ /*
+- * Wi-Fi of the Galaxy S20+ (y2s, Exynos 990), steps W2a and W2b of PLANS/06-wireless.md: the PCIe
+- * link to the Broadcom BCM4375 B1, as far as reading the chip's configuration space. The chip is
+- * the endpoint of PCIe channel 0, Samsung's "host-v0" controller (compatible "samsung,exynos-pcie"):
+- * a DesignWare core with Samsung's glue registers (ELBI), a one-lane Gen2 PHY and its PCS, all in
+- * the HSI1 block. Nothing at all is done without the boot-arg:
++ * SM-G981B BCM4375 link-only experiment, derived from Jesvi's Exynos 990 PCIe0
++ * driver (XNU overlay, Apple Public Source License 2.0). Keep the donor's
++ * LICENSE.APSL with this derivative.
+  *
+- *   wifi_pcie=1        read-only: what S-Boot left in the PMU (PHY isolation), the clocks, the
+- *                      sysreg, the pins, ELBI/PHY/PCS/DBI and the LTSSM
+- *   wifi_pcie=2        the same look, then the link: pins, WLAN_REG_ON, clocks, PMU, PHY
+- *                      calibration, the root port's set-up, PERST#, LTSSM, L0 (two tries), then
+- *                      the endpoint's id, class and BAR sizes through the iATU's CFG0 window. On a
+- *                      failure: the LTSSM's path and history, then LTSSM off, PERST# and
+- *                      WLAN_REG_ON low, everything else left as it is.
+- *   wifi_pcie_force=1  with either, also read the PHY, PCS and DBI where Samsung never does (the
+- *                      PHY isolated by the PMU, lane 0 off, or the block's clock forced off): such a
+- *                      read may stall the bus.
+- *   wifi_pcie_wait=S   with 2: the link only S seconds after the look (default 20: the system up).
+- *   wifi_pcie=3        as 2, then W3: the DMA pool the loader set aside below 4 GB (/chosen
+- *                      wifi-dma-base) granted to the PCIe block, 64 KB at a time, through Samsung's
+- *                      hypervisor (HVC 0xc6000101, as z3s's brcmfmac s2mpu.c).
+- *   wifi_pcie=4        as 3, then W4/W5 (redwood_bcm4375.c): the BARs, the chip's cores, the firmware
+- *                      and NVRAM from /fw into its RAM and started, the message rings, the firmware's
+- *                      version and address, the CLM, and a scan whose networks go to the log.
+- *
+- * Every line goes to the loader's log ("wifi: ..."). The work is done on a thread of its own and
+- * every wait is bounded; an MMIO access that never completes is the one thing that cannot be.
+- *
+- * No power domain, no D-TZPC restore: HSI1 is not a switchable domain (the device tree has no
+- * pd-hsi1 and cal-if's flexpmu_cal_local_exynos9830.h has only hsi0_on; the UFS this kernel boots
+- * from is in HSI1), so it has been on, its TZPC set, since S-Boot. What the PMU has for PCIe ch0 is
+- * the PHY isolation bit, PCIE_PHY_CONTROL. Samsung leaves HSI1's PCIe clocks to hardware auto
+- * gating (the DT gives the controller none: pcie-clk-num = phy-clk-num = 0); z3s, which has this
+- * chip working under mainline Linux on the same SoC, turns the gates on by hand, and so does this.
+- *
+- * Sources, cited [tag]line (copies in the session's files/wireless-ref/):
+- *   [rc]   ExtremeXT/android_kernel_samsung_exynos990 drivers/pci/controller/dwc/
+- *          pcie-exynos-host-v0.c, the controller driver Samsung ships for this node
+- *   [hdr]  ... pcie-exynos-host-v0.h, its register names
+- *   [cal]  ... pcie-exynos9830-v0-cal.c, the PHY (Exynos 9830, ch0, Gen2, 26 MHz reference)
+- *   [dw]   ... pcie-designware-host.c (dw_pcie_setup_rc), [dwc] pcie-designware.c (dw_pcie_setup)
+- *   [z3s]  Bentlybro/z3s-mainline-linux kernel/drivers/pcie-exynos/pci-exynos.c
+- *   [cmu]  ... drivers/soc/samsung/cal-if/exynos9830/cmucal-sfr.c
+- *   [dhd]  bcmdhd dhd_custom_exynos.c (WLAN_REG_ON)
+- *   [dt]   this phone's dtb.img.0.dts / dtbo.img.0.dts
++ * Reference: Jesvi redwood_exynos_pcie.c (a6f218b59862b838983733b8117cbc2246458a8e1);
++ * Samsung host-v0 PHY and register references recorded in its original source.
++ * This stage trains the link and enumerates ID only. It never enables bus
++ * mastering, sizes BARs, installs IRQs, grants DMA, loads firmware or starts en0.
++ * It intentionally accepts neither wifi_pcie nor wifi_pcie_force.
+  */
+-
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+-#include <pexpert/device_tree.h>
+ #include <stdarg.h>
+ #include <sys/redwood_bbi2c.h>
+ #include <sys/systm.h>
+-#include <vm/memory_types.h>
++
++/* Generated locally after an exact merged stock x1s device-tree preflight. */
++#if __has_include(<sys/redwood_x1s_wifi_profile.h>)
++#include <sys/redwood_x1s_wifi_profile.h>
++#endif
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void loader_log_line(const char *line);
+ 
+ void redwood_exynos_pcie_init(void);
+ int redwood_wifi_dma_pool(uint64_t *phys, vm_offset_t *virt, size_t *size);
+-
+-struct redwood_bcm_bus {
+-	volatile uint8_t *cfg;
+-	volatile uint8_t *dbi;
+-	uint32_t mem_phys, mem_size;
+-	uint64_t bar0_size, bar2_size;
+-	bool bar0_wide, bar2_wide;
+-	uint64_t pool_phys;
+-	vm_offset_t pool_virt;
+-	size_t pool_mapped;
+-};
+-void redwood_bcm4375_run(const struct redwood_bcm_bus *bus);
+-static struct redwood_bcm_bus bcm_bus;
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Where things are: pcie@133B0000's reg, reg-names and ranges ([dt]dtb 10911) */
+@@ -85,8 +38,6 @@
+ #define DBI_PHYS                0x133f0000U
+ #define SYSREG_PHYS             0x13021044U     /* +0xc = 0x13021050, "sysreg + 0x1050" in [cal]91 */
+ #define CFG_PHYS                0x11ffe000U     /* "config": its first 4 KB is the CFG0 window [dw]351 */
+-#define MEM_PHYS                0x11000000U     /* ranges: 32-bit memory, PCI address = CPU address */
+-#define MEM_SIZE                0x00ff0000U
+ #define PMU_PHYS                0x15860000U
+ #define CMU_TOP_PHYS            0x1a330000U     /* [cmu]7 */
+ #define CMU_HSI1_PHYS           0x13000000U     /* [cmu]32 */
+@@ -144,7 +95,6 @@
+ #define DBI_AUX_CLK             0xb40U
+ #define DBI_L1SUB               0xb44U
+ #define ATU_ENABLE              (1U << 31)
+-#define ATU_TYPE_MEM            0U
+ #define ATU_TYPE_CFG0           4U
+ 
+ /* PMU, sysreg, CMU */
+@@ -167,7 +117,6 @@
+ /* Pins: bank offsets as Samsung's pinctrl-exynos-arm64.c exynos9830_pin_banks; 4-bit PUD fields */
+ #define BANK_GPB0               0x0e0U          /* PERIC1 */
+ #define BANK_GPA0               0x000U          /* ALIVE */
+-#define BANK_GPA3               0x060U          /* ALIVE */
+ #define PIN_REG_ON              4U              /* gpb0-4 ([dt]dtbo 2307 wlan, dtb 1548 cfg_wlanen) */
+ #define PIN_HOST_WAKE           7U              /* gpa0-7 on y2s ([dt]dtb 67); gpa3-7 on z3s */
+ #define PIN_CLKREQ              0U              /* gpf0-0, function 2, pull-up ([dt]dtb 839) */
+@@ -177,8 +126,7 @@
+ #define LINK_POLLS              25000U          /* 500 ms; [rc]1129 gives it 120 ms per try */
+ 
+ static volatile uint8_t *elbi, *phy, *pcs, *dbi, *sysreg, *pmu, *cmu_top, *cmu_hsi1, *cfg;
+-static volatile uint8_t *gpb0, *gpa0, *gpa3, *gpf0;
+-static uint32_t force;
++static volatile uint8_t *gpb0, *gpa0, *gpf0;
+ 
+ /*
+  * The PHY's register file for ch0 at a 26 MHz reference, Gen2: 48 common bytes at PHY + 4 * i,
+@@ -201,11 +149,7 @@
+ /* What the look logs of each block */
+ static const uint16_t elbi_regs[] = { 0x000, 0x00c, 0x018, 0x02c, 0x074, 0x088, 0x0f4, 0x1b8, 0x1c4, 0x1d0, 0x274,
+ 	                              0x288, 0x28c, 0x290, 0x294, 0x2c8 };
+-static const uint16_t phy_regs[] = { 0x000, 0x004, 0x040, 0x080, 0x0bc, 0x0c0, 0x0d8, 0x15c, 0x1fc };
+ static const uint16_t pcs_regs[] = { 0x00c, 0x0d0, 0x0ec, 0x0f8, 0x100, 0x104, 0x150, 0x154 };
+-static const uint16_t dbi_regs[] = { 0x000, 0x004, 0x008, 0x018, 0x07c, 0x080, 0x0a0, 0x710, 0x80c, 0x8bc, 0x8d0,
+-	                             0x900 };
+-static const uint16_t sysreg_regs[] = { 0x0, 0x4, 0x8, 0xc };
+ static const uint16_t top_regs[] = { TOP_MUX_HSI1_PCIE, TOP_DIV_HSI1_PCIE, TOP_GATE_HSI1_PCIE };
+ /* the user mux, the gates of [cmu]1337..1355 and the Q-channels of [cmu]2513..2518 */
+ static const uint16_t hsi1_regs[] = { 0x0620, 0x2000, 0x2024, 0x2028, 0x202c, 0x2030, 0x2034, 0x2038, 0x3000, 0x303c,
+@@ -273,25 +217,6 @@
+ 	wlog("%s%s", line, any == 0 ? "  [all zero: clock gated, or D-TZPC secure]" : all == ~0U ? "  [all ones: no answer]" : "");
+ }
+ 
+-/*
+- * The look at a block, unless Samsung would not touch it now: its PHY isolated by the PMU, or the
+- * block's clock forced off (MANUAL set, CG_VAL clear) in CMU_HSI1.
+- */
+-static void
+-dump_if(const char *name, volatile uint8_t *base, const uint16_t *offs, unsigned n, uint32_t gate, const char *unsafe)
+-{
+-	uint32_t g = rd(cmu_hsi1, gate);
+-
+-	if (unsafe == NULL && (g & GATE_MANUAL) && !(g & GATE_CG_VAL)) {
+-		unsafe = "its clock is gated off by hand";
+-	}
+-	if (unsafe != NULL && !force) {
+-		wlog("%s not read: %s (wifi_pcie_force=1 reads it anyway)", name, unsafe);
+-		return;
+-	}
+-	dump(name, base, offs, n);
+-}
+-
+ static uint32_t
+ pin_con(volatile uint8_t *bank, uint32_t pin)
+ {
+@@ -310,36 +235,6 @@
+ ltssm(void)
+ {
+ 	return rd(elbi, ELBI_RDLH_LINKUP) & 0x1f;
+-}
+-
+-/* ------------------------------------------------------------------------ */
+-/* W2a: the look (only reads)                                                */
+-
+-static void
+-look(void)
+-{
+-	uint32_t pmu_phy = rd(pmu, PMU_PCIE_PHY_CONTROL), lane0 = rd(sysreg, SYSREG_PHY_CONTROL) & PCS_LANE0_ENABLE;
+-	const char *isolated = (pmu_phy & 1) ? NULL : "the PMU isolates the PHY (PCIE_PHY_CONTROL bit 0 is 0)";
+-
+-	wlog("pmu PCIE_PHY_CONTROL(15860718)=%08x: PHY %s", pmu_phy, isolated ? "isolated" : "not isolated");
+-	dump("cmu_top hsi1_pcie mux/div/gate", cmu_top, top_regs, N(top_regs));
+-	dump("cmu_hsi1 pcie mux/gates/qch", cmu_hsi1, hsi1_regs, N(hsi1_regs));
+-	dump("sysreg(13021044)", sysreg, sysreg_regs, N(sysreg_regs));
+-	wlog("gpio REG_ON gpb0-4 con %x dat %u pud %x | host-wake gpa0-7 con %x dat %u, gpa3-7 con %x dat %u | "
+-	    "gpf0-0 CLKREQ con %x, gpf0-1 PERST# con %x dat %u", pin_con(gpb0, PIN_REG_ON), redwood_gpio_get(gpb0, PIN_REG_ON),
+-	    (rd(gpb0, REDWOOD_GPIO_PUD) >> (PIN_REG_ON * 4)) & 0xf, pin_con(gpa0, PIN_HOST_WAKE),
+-	    redwood_gpio_get(gpa0, PIN_HOST_WAKE), pin_con(gpa3, PIN_HOST_WAKE), redwood_gpio_get(gpa3, PIN_HOST_WAKE),
+-	    pin_con(gpf0, PIN_CLKREQ), pin_con(gpf0, PIN_PERST), redwood_gpio_get(gpf0, PIN_PERST));
+-	/* ELBI: Samsung's probe writes it before it lifts the isolation ([rc]2394 -> 1434), so it is safe */
+-	dump_if("elbi", elbi, elbi_regs, N(elbi_regs), GATE_ELBI_APB, NULL);
+-	dump_if("phy", phy, phy_regs, N(phy_regs), GATE_PHY_APB, isolated);
+-	dump_if("pcs", pcs, pcs_regs, N(pcs_regs), GATE_PCS_APB, isolated);
+-	/* the DBI: Samsung only with the isolation lifted and lane 0 on ([rc]1590..1626) */
+-	dump_if("dbi", dbi, dbi_regs, N(dbi_regs), GATE_DBI, isolated ? isolated : lane0 ? NULL : "lane 0 is off (sysreg+c bit 12)");
+-	if (!(rd(cmu_hsi1, GATE_ELBI_APB) & GATE_MANUAL) || (rd(cmu_hsi1, GATE_ELBI_APB) & GATE_CG_VAL) || force) {
+-		wlog("link: LTSSM %#x (0x11 = L0, 0 = detect quiet), LTSSM_ENABLE %u, D-state %u", ltssm(),
+-		    rd(elbi, ELBI_LTSSM_ENABLE) & 1, rd(elbi, ELBI_PM_DSTATE) & 7);
+-	}
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -437,13 +332,13 @@
+ 	/* dw_pcie_setup(): one lane [dwc]354, [dwc]376 */
+ 	set_clr(dbi, DBI_PORT_LINK, 0x3fU << 16, 0x1U << 16);
+ 	set_clr(dbi, DBI_WIDTH_SPEED, 0x1fU << 8, 0x1U << 8);
+-	/* dw_pcie_setup_rc(): no BARs, INTA, buses 0/1/0xff, IO+MEM+MASTER+SERR [dw]679..702 */
++	/* Configuration-only root port. Preserve no downstream bus-master capability. */
+ 	wr(dbi, DBI_MISC, 1);
+ 	wr(dbi, DBI_BAR0, 0);
+ 	wr(dbi, DBI_BAR1, 0);
+ 	set_clr(dbi, DBI_INTPIN, 0xff00U, 0x0100U);
+ 	set_clr(dbi, DBI_BUSES, 0x00ffffffU, 0x00ff0100U);
+-	set_clr(dbi, DBI_CMD, 0xffffU, 0x0107U);
++	set_clr(dbi, DBI_CMD, 0xffffU, 0x0103U);
+ 	/* a PCI-PCI bridge [dw]728, Samsung's ids 144d:ecec [rc]904 (a check that DBI writes land) */
+ 	set_clr(dbi, DBI_CLASS, 0xffff0000U, 0x06040000U);
+ 	wr(dbi, DBI_ID, 0xecec144dU);
+@@ -460,6 +355,7 @@
+ 	set_clr(dbi, DBI_LNKCTL, 0, 1U << 5);
+ 	set_clr(dbi, DBI_LNKCTL2, 0xfU, 0x1U);
+ 	set_clr(pcs, PCS_ELECIDLE, 1U << 3, 0);        /* [rc]1118 */
++	wr(dbi, DBI_MISC, 0);
+ 	wlog("step dbi: root port id %08x -> %08x (want ecec144d), class %08x, lnkcap %08x, lnkctl2 %08x", id,
+ 	    rd(dbi, DBI_ID), rd(dbi, DBI_CLASS), rd(dbi, DBI_LNKCAP), rd(dbi, DBI_LNKCTL2));
+ 	return true;
+@@ -529,30 +425,6 @@
+ 	wr(dbi, DBI_ATU_CR2, ATU_ENABLE);
+ }
+ 
+-/* A BAR's size, by writing all ones and reading back (the endpoint's memory decode is off). */
+-static uint64_t
+-bar_size(uint32_t off, bool *wide)
+-{
+-	uint32_t lo = rd(cfg, off), hi, mlo, mhi = ~0U;
+-	uint64_t mask;
+-
+-	*wide = (lo & 0x7) == 0x4;
+-	wr(cfg, off, ~0U);
+-	mlo = rd(cfg, off);
+-	wr(cfg, off, lo);
+-	if (*wide) {
+-		hi = rd(cfg, off + 4);
+-		wr(cfg, off + 4, ~0U);
+-		mhi = rd(cfg, off + 4);
+-		wr(cfg, off + 4, hi);
+-	}
+-	if ((mlo & ~0xfU) == 0 && (!*wide || mhi == 0)) {
+-		return 0;               /* not implemented */
+-	}
+-	mask = ((uint64_t)mhi << 32) | (mlo & ~0xfU);
+-	return ~mask + 1;
+-}
+-
+ /* After a failure: LTSSM off and PERST# low as exynos_pcie_poweroff() [rc]2958..2962, then WLAN_REG_ON low. */
+ static void
+ stop(const char *why, bool trained)
+@@ -571,9 +443,8 @@
+ static bool
+ link_up(void)
+ {
+-	uint32_t v, id = ~0U, cls, i;
+-	uint64_t bar0, bar2;
+-	bool up = false, wide0, wide2;
++	uint32_t v, id = ~0U, i;
++	bool up = false;
+ 	unsigned attempt;
+ 
+ 	/*
+@@ -611,13 +482,30 @@
+ 	for (i = 0; i < N(hsi1_gates); i++) {
+ 		set_clr(cmu_hsi1, hsi1_gates[i], GATE_HWACG, GATE_MANUAL | GATE_CG_VAL);
+ 	}
++	if ((rd(cmu_hsi1, HSI1_MUX_PCIE_USER) & ((1U << 16) | (1U << 4))) != (1U << 4) ||
++	    !(rd(cmu_top, TOP_GATE_HSI1_PCIE) & GATE_CG_VAL)) {
++		wlog("x1s link blocked: PCIe clock mux/gate did not settle; no PCIe block read");
++		pin_out(gpb0, PIN_REG_ON, 0);
++		return false;
++	}
++	for (i = 0; i < N(hsi1_gates); i++) {
++		if (!(rd(cmu_hsi1, hsi1_gates[i]) & GATE_CG_VAL)) {
++			wlog("x1s link blocked: PCIe clock gate did not latch; no PCIe block read");
++			pin_out(gpb0, PIN_REG_ON, 0);
++			return false;
++		}
++	}
+ 	dump("step clocks: cmu_top", cmu_top, top_regs, N(top_regs));
+ 	dump("step clocks: cmu_hsi1", cmu_hsi1, hsi1_regs, N(hsi1_regs));
+ 
+ 	/* PHY isolation off [rc]2817 (poweron), [z3s]135 */
+ 	set_clr(pmu, PMU_PCIE_PHY_CONTROL, 0, 1);
+ 	delay(100);
+-	wlog("step pmu: PCIE_PHY_CONTROL %08x (want bit 0 set)", rd(pmu, PMU_PCIE_PHY_CONTROL));
++	if (!(rd(pmu, PMU_PCIE_PHY_CONTROL) & 1U)) {
++		wlog("x1s link blocked: PHY is isolated; no PCIe block read");
++		pin_out(gpb0, PIN_REG_ON, 0);
++		return false;
++	}
+ 
+ 	/*
+ 	 * Two tries, as Samsung retries (up to 10, [rc]1140): PHY calibration, controller and root port,
+@@ -646,14 +534,14 @@
+ 	/* stale interrupt pulses cleared [rc]1171 */
+ 	wr(elbi, ELBI_IRQ_PULSE, rd(elbi, ELBI_IRQ_PULSE));
+ 
+-	/* bus 1 device 0 function 0 behind CFG0 in region 1, the memory window in region 0 [rc]1178 */
++	/* Only CFG0: no outbound endpoint memory window. */
+ 	atu(1, ATU_TYPE_CFG0, CFG_PHYS, 0x1000, 1U << 24);
+-	atu(0, ATU_TYPE_MEM, MEM_PHYS, MEM_SIZE, MEM_PHYS);
+ 	wr(dbi, DBI_ATU_VIEWPORT, 1);
+ 	v = rd(dbi, DBI_ATU_CR2);
+ 	wlog("atu: region 1 CR2 %08x (want 80000000), CR1 %08x, base %08x, target %08x", v, rd(dbi, DBI_ATU_CR1),
+ 	    rd(dbi, DBI_ATU_BASE), rd(dbi, DBI_ATU_TARGET));
+ 	if (v != ATU_ENABLE) {
++		wr(dbi, DBI_ATU_CR2, 0);
+ 		stop("the iATU does not take the CFG0 region (viewport mode absent?)", true);
+ 		return false;
+ 	}
+@@ -671,128 +559,35 @@
+ 		}
+ 		delay(10000);
+ 	}
+-	cls = rd(cfg, 0x08);
+-	wlog("endpoint 01:00.0: id %04x:%04x (want 14e4:4475), class %06x rev %02x, header %02x, subsystem %08x, cmd/status %08x",
+-	    id & 0xffff, id >> 16, cls >> 8, cls & 0xff, (rd(cfg, 0x0c) >> 16) & 0x7f, rd(cfg, 0x2c), rd(cfg, 0x04));
++	/* Shut the only outbound window before even reporting the result. */
++	wr(dbi, DBI_ATU_CR2, 0);
+ 	if (id != 0x447514e4U) {
+-		stop(id == ~0U ? "the endpoint does not answer configuration reads" : "not the BCM4375 (14e4:4475)", true);
++		wlog("x1s link endpoint: observed %04x:%04x; expected 14e4:4475", id & 0xffffU, id >> 16);
++		stop("BCM4375 ID not confirmed", false);
+ 		return false;
+ 	}
+-	bar0 = bar_size(0x10, &wide0);
+-	bar2 = bar_size(0x18, &wide2);
+-	bcm_bus.bar0_size = bar0;
+-	bcm_bus.bar2_size = bar2;
+-	bcm_bus.bar0_wide = wide0;
+-	bcm_bus.bar2_wide = wide2;
+-	wlog("endpoint BARs: BAR0 %s %llu KB, BAR2 %s %llu KB", wide0 ? "64-bit" : "32-bit", bar0 >> 10,
+-	    wide2 ? "64-bit" : "32-bit", bar2 >> 10);
+-	dump("dbi", dbi, dbi_regs, N(dbi_regs));
+-	wlog("W2b PASS: link up, BCM4375 14e4:4475 answers; link, clocks and WLAN_REG_ON left on");
++	wr(elbi, ELBI_LTSSM_ENABLE, 0);
++	pin_out(gpf0, PIN_PERST, 0);
++	pin_out(gpb0, PIN_REG_ON, 0);
++	wlog("X1S WIFI LINK PASS: endpoint 14e4:4475; CFG0 closed, LTSSM off, WLAN_REG_ON low; no DMA or firmware");
+ 	return true;
+ }
+ 
+-/* ------------------------------------------------------------------------ */
+-/* W3: memory the chip may reach                                             */
+-
+-/*
+- * The DMA pool the loader set aside below 4 GB (/chosen wifi-dma-base, wifi-dma-size), mapped
+- * normal non-cacheable (write combined: the driver memcpy()s through it, which device memory
+- * would fault on unaligned). 0 when there is one.
+- *
+- * Only a window of the pool is mapped into kernel VA, from kernel_map (ml_io_map_unmappable): the
+- * 8 MB io_submap behind ml_io_map()/ml_io_map_wcomb() cannot take it (kmem_alloc ... failed with 3
+- * @vm_kern.c:178). The S2MPU grants below walk the pool by physical address, not the mapping.
+- */
+-#define POOL_MAP_MAX            (4UL * 1024 * 1024)
+-
+-static uint64_t pool_phys;
+-static vm_offset_t pool_virt;
+-static size_t pool_size;
+-static size_t pool_mapped;
+-static bool pool_granted;
+-
++/* Compatibility symbol for configurations still linking the other donor objects. */
+ int
+ redwood_wifi_dma_pool(uint64_t *phys, vm_offset_t *virt, size_t *size)
+ {
+-	if (pool_virt == 0) {
+-		DTEntry chosen;
+-		void const *base = NULL, *bytes = NULL;
+-		unsigned int base_size = 0, bytes_size = 0;
+-
+-		if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+-		    SecureDTGetProperty(chosen, "wifi-dma-base", &base, &base_size) != kSuccess || base_size != 8 ||
+-		    SecureDTGetProperty(chosen, "wifi-dma-size", &bytes, &bytes_size) != kSuccess || bytes_size != 8) {
+-			return -1;
+-		}
+-		memcpy(&pool_phys, base, 8);
+-		memcpy(&pool_size, bytes, 8);
+-		pool_mapped = pool_size < POOL_MAP_MAX ? pool_size : POOL_MAP_MAX;
+-		pool_virt = ml_io_map_unmappable((vm_offset_t)pool_phys, pool_mapped, VM_WIMG_WCOMB);
+-		if (pool_virt == 0) {
+-			return -1;
+-		}
+-	}
+-	*phys = pool_phys;
+-	*virt = pool_virt;
+-	*size = pool_size;
+-	return pool_granted ? 0 : 1;
+-}
+-
+-/* Samsung's hypervisor: the PCIe block (HSI1, S2MPU index 24, VID 1) may reach a 64 KB granule, or not ([s2mpu]) */
+-#define HVC_S2MPU_WIFI          0xc6000101UL
+-#define S2MPU_HSI1              ((1UL << 16) | 24UL)
+-#define S2MPU_GRANULE           0x10000UL
+-#define S2MPU_READ_WRITE        3UL
+-
+-static uint64_t
+-hvc5(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+-{
+-	register uint64_t x0 __asm__("x0") = function;
+-	register uint64_t x1 __asm__("x1") = a1;
+-	register uint64_t x2 __asm__("x2") = a2;
+-	register uint64_t x3 __asm__("x3") = a3;
+-	register uint64_t x4 __asm__("x4") = a4;
+-
+-	__asm__ volatile ("dsb sy\n\thvc #0\n\tdsb sy" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4) : :
+-            "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+-	return x0;
+-}
+-
+-/* The whole pool granted to the PCIe block, once: the driver's rings and buffers all come from it. */
+-static void
+-grant_pool(void)
+-{
+-	uint64_t phys, first = ~0ULL, ret;
+-	vm_offset_t virt;
+-	size_t size;
+-	uint32_t ok = 0, failed = 0;
+-
+-	if (redwood_wifi_dma_pool(&phys, &virt, &size) < 0) {
+-		wlog("W3: no DMA pool from the loader (/chosen wifi-dma-base): no grants");
+-		return;
+-	}
+-	for (uint64_t at = phys; at < phys + size; at += S2MPU_GRANULE) {
+-		ret = hvc5(HVC_S2MPU_WIFI, S2MPU_HSI1, at, S2MPU_GRANULE, S2MPU_READ_WRITE);
+-		if (ret == 0) {
+-			ok++;
+-		} else {
+-			failed++;
+-			first = first == ~0ULL ? ret : first;
+-		}
+-	}
+-	pool_granted = failed == 0;
+-	wlog("W3 %s: DMA pool %llx size %zx (mapped at %lx): %u granules granted, %u refused (first answer %#llx)",
+-	    failed ? "FAIL" : "PASS", phys, size, (unsigned long)virt, ok, failed, first == ~0ULL ? 0 : first);
+-}
+-
+-static void
+-pcie_thread(__unused void *parameter, __unused wait_result_t result)
+-{
+-	uint32_t mode = 0, wait = 20;
+-
+-	PE_parse_boot_argn("wifi_pcie", &mode, sizeof(mode));
+-	PE_parse_boot_argn("wifi_pcie_force", &force, sizeof(force));
+-	PE_parse_boot_argn("wifi_pcie_wait", &wait, sizeof(wait));
++	(void)phys;
++	(void)virt;
++	(void)size;
++	return -1;
++}
++
++static void
++x1s_wifi_link_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	/* Let the existing BOOT, storage and thermal monitoring reach steady state. */
++	delay_for_interval(20, NSEC_PER_SEC);
+ 	elbi = (volatile uint8_t *)ml_io_map(ELBI_PHYS, 0x1000);
+ 	phy = (volatile uint8_t *)ml_io_map(PHY_PHYS, 0x1000);
+ 	pcs = (volatile uint8_t *)ml_io_map(PCS_PHYS, 0x1000);
+@@ -804,61 +599,35 @@
+ 	cfg = (volatile uint8_t *)ml_io_map(CFG_PHYS, 0x1000);
+ 	gpb0 = redwood_gpio_bank(REDWOOD_PINCTRL_PERIC1, BANK_GPB0);
+ 	gpa0 = redwood_gpio_bank(REDWOOD_PINCTRL_ALIVE, BANK_GPA0);
+-	gpa3 = redwood_gpio_bank(REDWOOD_PINCTRL_ALIVE, BANK_GPA3);
+ 	gpf0 = redwood_gpio_bank(PINCTRL_HSI1, 0);
+-
+-	wlog("wifi_pcie=%u: PCIe ch0 (BCM4375): %s%s", mode, mode == 1 ? "W2a, the look (read-only)" :
+-	    mode == 2 ? "W2b, link up" : mode == 3 ? "W2b + W3, link up and DMA grants" :
+-	    "W2b + W3 + W4/W5, link up, DMA grants, the firmware and a scan", force ? ", wifi_pcie_force=1" : "");
+-	{
+-		uint64_t phys;
+-		vm_offset_t virt;
+-		size_t size;
+-
+-		if (redwood_wifi_dma_pool(&phys, &virt, &size) < 0) {
+-			wlog("dma pool: none from the loader");
+-		} else {
+-			wlog("dma pool: %llx size %zx, mapped at %lx", phys, size, (unsigned long)virt);
+-		}
+-	}
+-	look();
+-	if (mode >= 2) {
+-		/*
+-		 * The link once the system is up (boot-arg wifi_pcie_wait=S, default 20 s): HSI1 also carries the
+-		 * UFS the system is read from, and should the link stall it, the run can still be ended and its
+-		 * log kept (Vol-Down + Power) rather than the boot stopping without a word.
+-		 */
+-		wlog("link up in %u s (wifi_pcie_wait)", wait);
+-		delay_for_interval(wait, NSEC_PER_SEC);
+-		if (link_up() && mode >= 3) {
+-			grant_pool();
+-			if (mode >= 4 && pool_granted) {
+-				bcm_bus.cfg = cfg;
+-				bcm_bus.dbi = dbi;
+-				bcm_bus.mem_phys = MEM_PHYS;
+-				bcm_bus.mem_size = MEM_SIZE;
+-				bcm_bus.pool_phys = pool_phys;
+-				bcm_bus.pool_virt = pool_virt;
+-				bcm_bus.pool_mapped = pool_mapped;
+-				redwood_bcm4375_run(&bcm_bus);
+-			} else if (mode >= 4) {
+-				wlog("W4 not tried: the DMA pool is not granted");
+-			}
+-		}
+-	}
+-	wlog("done");
++	if (!elbi || !phy || !pcs || !dbi || !sysreg || !pmu || !cmu_top ||
++	    !cmu_hsi1 || !cfg || !gpb0 || !gpa0 || !gpf0) {
++		wlog("x1s link blocked: one or more board mappings unavailable");
++		return;
++	}
++	if (pin_con(gpb0, PIN_REG_ON) == REDWOOD_GPIO_OUTPUT && redwood_gpio_get(gpb0, PIN_REG_ON)) {
++		wlog("x1s link blocked: WLAN_REG_ON already driven high");
++		return;
++	}
++	wlog("X1S WIFI LINK START: configuration-only, no DMA or firmware");
++	(void)link_up();
+ }
+ 
+ void
+ redwood_exynos_pcie_init(void)
+ {
+-	uint32_t mode = 0;
++	uint32_t requested = 0;
+ 	thread_t thread;
+-
+-	if (!PE_parse_boot_argn("wifi_pcie", &mode, sizeof(mode)) || mode < 1 || mode > 4) {
++	if (!PE_parse_boot_argn("x1s_wifi_link", &requested, sizeof(requested)) || requested != 1) {
+ 		return;
+ 	}
+-	if (kernel_thread_start(pcie_thread, NULL, &thread) == KERN_SUCCESS) {
++#if !defined(REDWOOD_X1S_WIFI_PROFILE_V1) || REDWOOD_X1S_WIFI_PROFILE_V1 != 1
++	wlog("x1s link blocked: no built-in SM-G981B Wi-Fi preflight profile");
++	return;
++#endif
++	if (kernel_thread_start(x1s_wifi_link_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+-	}
+-}
++	} else {
++		wlog("x1s link blocked: unable to start worker");
++	}
++}
