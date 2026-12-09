@@ -494,6 +494,21 @@ static void draw_menu(int sel, bool full)
 	show();
 }
 
+/* The opt-in provider is in exynos-mobile.c, next to the old touchtest. */
+int x1s_menu_touch_begin(void);
+int x1s_menu_touch_poll(int width, int height, int *down_x, int *down_y,
+			int *up_x, int *up_y);
+void x1s_menu_touch_end(void);
+
+static int menu_hit_test(int x, int y)
+{
+	struct menu_geometry m = menu_geometry();
+
+	if (m.step <= 0 || x < m.left || x >= m.right || y < m.top || y >= m.end)
+		return -1;
+	return (y - m.top) / m.step;
+}
+
 static struct udevice *key_dev[3];          /* up, down, power */
 
 static int keys_down(void)
@@ -536,7 +551,7 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 {
 	struct udevice *udc = NULL;
 	int sel, last, now, i, ret;
-	bool usb_continue = false;
+	bool usb_continue = false, touch_active = false;
 	ulong keys_at;
 	const char *s;
 	char *eq;
@@ -582,6 +597,9 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	draw_menu(sel, true);
 	picked = -1;
 	last = keys_down();                         /* a key held from before (the restart) is no press */
+	s = env_get("x1s_menu_touch");
+	if (!last && s && !strcmp(s, "1"))
+		touch_active = x1s_menu_touch_begin() == 0;
 	keys_at = get_timer(0);
 	for (;;) {
 		if (udc) {
@@ -614,10 +632,31 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 				break;
 			draw_menu(sel, false);
 		}
-		last = now;
 		if (ctrlc())
 			break;
+		/* A clean tap can move the highlight only. A physical key, or the
+		 * existing deliberate host command, still selects the action. */
+		if (touch_active && !now && !last) {
+			int x0, y0, x1, y1;
+			int tapped = x1s_menu_touch_poll(vp->xsize, vp->ysize,
+							&x0, &y0, &x1, &y1);
+
+			if (tapped < 0) {
+				touch_active = false;	/* provider already cleaned up */
+			} else if (tapped > 0) {
+				int row = menu_hit_test(x0, y0);
+
+				if (row >= 0 && row < nitems &&
+				    row == menu_hit_test(x1, y1) && row != sel) {
+					sel = row;
+					draw_menu(sel, false);
+				}
+			}
+		}
+		last = now;
 	}
+	if (touch_active)
+		x1s_menu_touch_end();
 	if (udc) {
 		udc_device_put(udc);
 		g_dnl_unregister();
