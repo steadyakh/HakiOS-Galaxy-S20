@@ -240,8 +240,8 @@ U_BOOT_CMD(x1sbar, 4, 0, do_x1sbar,
 static char titles[MAX_ITEMS][40];
 static bool configured[MAX_ITEMS];
 static int rows[MAX_ITEMS + 2], nitems;
-enum menu_page { MENU_HOME, MENU_POWER, MENU_EXPORT };
-enum menu_action { MENU_OPEN_POWER = MAX_ITEMS, MENU_OPEN_EXPORT, MENU_BACK };
+enum menu_page { MENU_HOME, MENU_POWER, MENU_ADVANCED, MENU_EXPORT };
+enum menu_action { MENU_OPEN_POWER = MAX_ITEMS, MENU_OPEN_ADVANCED, MENU_OPEN_EXPORT, MENU_BACK };
 
 static void menu_rows(enum menu_page page, bool export_ready)
 {
@@ -257,18 +257,27 @@ static void menu_rows(enum menu_page page, bool export_ready)
 				rows[nitems++] = power_actions[i];
 		return;
 	}
-	if (page == MENU_EXPORT) {
+	if (page == MENU_ADVANCED || page == MENU_EXPORT) {
 		rows[nitems++] = MENU_BACK;
+		if (page == MENU_ADVANCED) {
+			if (configured[6])
+				rows[nitems++] = 6;
+			if (configured[7])
+				rows[nitems++] = 7;
+			if (export_ready)
+				rows[nitems++] = MENU_OPEN_EXPORT;
+		}
 		return;
 	}
 	for (i = 0; i < MAX_ITEMS; i++) {
 		if (i == 3) {
 			if (configured[3] || configured[4] || configured[5])
 				rows[nitems++] = MENU_OPEN_POWER;
-		} else if (i != 4 && i != 5 && configured[i]) {
+		} else if (i == 6) {
+			if (configured[6] || configured[7])
+				rows[nitems++] = MENU_OPEN_ADVANCED;
+		} else if (i != 4 && i != 5 && i != 7 && configured[i]) {
 			rows[nitems++] = i;
-			if (i == 7 && export_ready)
-				rows[nitems++] = MENU_OPEN_EXPORT;
 		}
 	}
 }
@@ -495,11 +504,13 @@ static void draw_menu(enum menu_page page, int sel, bool full)
 		text_centred(vp->ysize * 18 / 100, "HakiOS", scale, MENU_BLUE);
 		text_centred(vp->ysize * 22 / 100,
 			     page == MENU_POWER ? "Restart & Power" :
-			     page == MENU_EXPORT ? "Save Diagnostics" : "Recovery Menu",
+			     page == MENU_EXPORT ? "Save Diagnostics" :
+			     page == MENU_ADVANCED ? "Advanced Utilities" : "Recovery Menu",
 			     scale + 1, MENU_WHITE);
 		text_centred(vp->ysize * 28 / 100,
 			     page == MENU_POWER ? "Choose how to leave recovery" :
 			     page == MENU_EXPORT ? "Export the current U-Boot console over USB" :
+			     page == MENU_ADVANCED ? "Check hardware and read boot logs" :
 						   "Boot options and diagnostics",
 			     1, MENU_SECOND);
 		if (page == MENU_EXPORT) {
@@ -522,14 +533,17 @@ static void draw_menu(enum menu_page page, int sel, bool full)
 		int arrow = m.right - pad - unit * 3;
 		const char *title = index == MENU_BACK ? "Back" :
 				    index == MENU_OPEN_POWER ? "Restart & Power" :
+				    index == MENU_OPEN_ADVANCED ? "Advanced Utilities" :
 				    index == MENU_OPEN_EXPORT ? "Save Diagnostics to Computer" :
 				    index == 6 && !strcmp(titles[i], "More...") ?
-				    "Advanced Utilities" : titles[i];
+				    "Hardware Tools" : titles[i];
 		const char *desc = style ? style->description :
 				   index == MENU_OPEN_POWER ? "Restart, open TWRP or turn off" :
+				   index == MENU_OPEN_ADVANCED ? "Hardware tools and diagnostics" :
 				   index == MENU_OPEN_EXPORT ? "Export this boot's console over USB" : NULL;
 		enum menu_glyph glyph = style ? style->glyph :
-					index == MENU_OPEN_EXPORT ? GLYPH_USB : GLYPH_RESTART;
+					index == MENU_OPEN_EXPORT ? GLYPH_USB :
+					index == MENU_OPEN_ADVANCED ? GLYPH_TOOLS : GLYPH_RESTART;
 		bool subtitle = desc && m.step > title_h + font->height + 8;
 
 		if (i == sel) {
@@ -615,7 +629,7 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 {
 	struct udevice *udc = NULL;
 	enum menu_page page = MENU_HOME;
-	int sel, last, now, i, action = -1, back_target = -1;
+	int sel, last, now, i, action = -1;
 	char name[16];
 	bool usb_continue = false, touch_active = false;
 	ulong keys_at;
@@ -644,6 +658,8 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	sel = env_get_ulong("x1smenu_default", 10, 0);
 	if (sel >= 3 && sel <= 5)
 		sel = MENU_OPEN_POWER;
+	else if (sel == 6 || sel == 7)
+		sel = MENU_OPEN_ADVANCED;
 	
 	/* fastboot in the background, at the address "HakiOS over USB" uses */
 	fastboot_init((void *)env_get_hex("fastboot_addr_r", 0), 0);
@@ -696,14 +712,32 @@ static int do_x1smenu(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 			else {
 				int chosen = rows[sel];
 
-				if (chosen == MENU_OPEN_POWER || chosen == MENU_OPEN_EXPORT ||
-				    chosen == MENU_BACK) {
-					page = chosen == MENU_OPEN_POWER ? MENU_POWER :
-					       chosen == MENU_OPEN_EXPORT ? MENU_EXPORT : MENU_HOME;
+				if (chosen >= MAX_ITEMS) {
+					int focus = MENU_BACK;
+
+					switch (chosen) {
+					case MENU_OPEN_POWER:
+						page = MENU_POWER;
+						break;
+					case MENU_OPEN_ADVANCED:
+						page = MENU_ADVANCED;
+						break;
+					case MENU_OPEN_EXPORT:
+						page = MENU_EXPORT;
+						break;
+					case MENU_BACK:
+						if (page == MENU_EXPORT) {
+							page = MENU_ADVANCED;
+							focus = MENU_OPEN_EXPORT;
+						} else {
+							focus = page == MENU_POWER ?
+								MENU_OPEN_POWER : MENU_OPEN_ADVANCED;
+							page = MENU_HOME;
+						}
+						break;
+					}
 					menu_rows(page, udc != NULL);
-					sel = menu_find_row(chosen == MENU_BACK ? back_target : MENU_BACK);
-					if (chosen != MENU_BACK)
-						back_target = chosen;
+					sel = menu_find_row(focus);
 					draw_menu(page, sel, true);
 					/* A Power held across the page change must not select. */
 					last = now;
