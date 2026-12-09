@@ -1,0 +1,3 @@
+# Optional PCM-only test. No physical speaker backend may be enabled for this run.
+/redwood/bin/sound_test level 0.05 raw 1
+/redwood/bin/sound_test springboard wait 3 route level 0.05 tone 2
