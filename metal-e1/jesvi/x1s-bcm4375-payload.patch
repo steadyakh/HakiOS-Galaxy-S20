@@ -2,9 +2,9 @@ diff --git a/userland/build.sh b/userland/build.sh
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -149,7 +149,19 @@
- 
- 
- 
+ # com.apple.private.corewifi-xpc from 1 to none, and the session's whole failed-lookup count from 331 to 305.
+ # (Count a QEMU run log with its duplicate lines removed: run-ios.sh prints launchd's log twice.)
+ # WIFID=0 leaves it out.
 -[ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
 +if [ "${X1S_BCM4375_FW_STAGE:-0}" = 1 ]; then
 +	if [ "${DEVICE:-}" != x1s ] || [ -n "${SHARE:-}" ] || [ "${WIFID-1}" = 0 ]; then
