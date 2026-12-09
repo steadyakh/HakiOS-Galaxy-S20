@@ -1,0 +1,59 @@
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+index 9040f92..299248d 100644
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -105,11 +105,15 @@ panfrost_disk_cache_store(struct disk_cache *cache,
+ 
+    disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
+    const char *name = uncompiled->nir->info.name;
+-   const char *trace = name && strcmp(name, "A2Xghfc") == 0 ? getenv("RWA_TRACE_A2_CACHE") : NULL;
++   const char *trace = name && (!strcmp(name, "A2Xghfc") || !strcmp(name, "A3Xghfc"))
++      ? getenv("RWA_TRACE_A2_CACHE") : NULL;
+    if (trace && strcmp(trace, "1") == 0) {
+       char hex[41];
+       _mesa_sha1_format(hex, cache_key);
+-      fprintf(stderr, "RWA CACHE PUT A2Xghfc key=%s backend=%s bytes=%zu state=submitted-not-verified\n",
++      fprintf(stderr,
++              !strcmp(name, "A3Xghfc")
++                 ? "RWA CACHE PUT A3Xghfc key=%s backend=%s bytes=%zu state=submitted-not-verified\n"
++                 : "RWA CACHE PUT A2Xghfc key=%s backend=%s bytes=%zu state=submitted-not-verified\n",
+               hex, rwa_disk_cache_backend(cache), blob.size);
+    }
+    blob_finish(&blob);
+@@ -126,14 +130,15 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+                              struct panfrost_shader_binary *binary)
+ {
+    const char *name = uncompiled->nir->info.name;
++   const bool a3 = name && strcmp(name, "A3Xghfc") == 0;
+    const char *trace_env =
+-      name && strcmp(name, "A2Xghfc") == 0
++      (a3 || (name && strcmp(name, "A2Xghfc") == 0))
+          ? getenv("RWA_TRACE_A2_CACHE") : NULL;
+    const bool trace = trace_env && strcmp(trace_env, "1") == 0;
+ #ifdef ENABLE_SHADER_CACHE
+    if (!cache) {
+       if (trace)
+-         fprintf(stderr, "x1s-ul: RWA A2Xghfc compiled-cache lookup=unavailable\n");
++         fprintf(stderr, "x1s-ul: RWA %s compiled-cache lookup=unavailable\n", name);
+       return false;
+    }
+ 
+@@ -157,7 +162,8 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+       for (size_t i = 0; i < sizeof(*key); i++)
+          snprintf(variant_hex + 2 * i, 3, "%02x", (unsigned)variant[i]);
+       fprintf(stderr,
+-              "x1s-ul: RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu backend=%s\n",
++              a3 ? "x1s-ul: RWA A3Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu backend=%s\n" :
++                   "x1s-ul: RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu backend=%s\n",
+               buffer ? "hit" : "miss", disk_hex, nir_hex, variant_hex,
+               buffer ? size : (size_t)0, rwa_disk_cache_backend(cache));
+       rwa_disk_cache_trace_entry(cache, cache_key, disk_hex);
+@@ -186,7 +192,7 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+    return true;
+ #else
+    if (trace)
+-      fprintf(stderr, "x1s-ul: RWA A2Xghfc compiled-cache lookup=disabled\n");
++      fprintf(stderr, "x1s-ul: RWA %s compiled-cache lookup=disabled\n", name);
+    return false;
+ #endif
+ }
