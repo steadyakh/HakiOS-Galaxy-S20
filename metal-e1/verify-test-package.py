@@ -65,14 +65,14 @@ def plist_fields(path):
     return job, job.get("EnvironmentVariables", {})
 
 
-def job_audit(root, profile):
+def job_audit(root, profile, expected_program):
     jobs = payload_path(root, "LaunchDaemons")
     bb_path = jobs / (JOB + ".plist")
     job, env = plist_fields(bb_path)
     args = job.get("ProgramArguments", [])
     program = job.get("Program", args[0] if isinstance(args, list) and args else None)
-    if job.get("Label") != JOB or not isinstance(program, str) or not program.startswith("/") or Path(program).name != "backboardd":
-        raise AuditError("wrong launch label or executable: " + str(bb_path))
+    if job.get("Label") != JOB or program != expected_program:
+        raise AuditError(f"wrong launch label or executable in {bb_path} (expected {expected_program})")
     if job.get("StandardErrorPath") != "/dev/console":
         raise AuditError("backboardd stderr is not routed to /dev/console")
     active = {name for name in ENV if name in env and env[name] not in ("0", "1")}
@@ -148,6 +148,8 @@ def sha256_arg(value):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--jobs-root", type=Path, required=True, help="Redwood volume root (staged or read back)")
+    p.add_argument("--backboardd-program", default="/usr/libexec/backboardd",
+                   help="expected absolute executable, from this build\'s stock job if different")
     p.add_argument("--shader-root", type=Path, help="shader payload volume root, defaults to --jobs-root")
     p.add_argument("--shader-binary", required=True, help="physical path relative to shader volume root")
     p.add_argument("--shader-sha256", required=True, type=sha256_arg, help="digest from intended link output, before packaging")
@@ -158,12 +160,14 @@ def main(argv=None):
     p.add_argument("--pacing-sha256", type=sha256_arg)
     p.add_argument("--boot-args", type=Path, help="text of actual image boot args or final packing input")
     a = p.parse_args(argv)
+    if not a.backboardd_program.startswith("/") or Path(a.backboardd_program).name != "backboardd":
+        p.error("--backboardd-program must be the exact absolute backboardd path")
     if any((a.pacing_binary, a.pacing_root, a.pacing_sha256)):
         if a.profile != "control" or not all((a.pacing_binary, a.pacing_sha256, a.boot_args)):
             p.error("PR #4 requires the control shader profile, pacing binary and hash, and --boot-args")
     try:
-        report = {"scope": a.scope, "profile": a.profile}
-        report.update(job_audit(a.jobs_root, a.profile))
+        report = {"scope": a.scope, "profile": a.profile, "boot_args_checked": a.boot_args is not None}
+        report.update(job_audit(a.jobs_root, a.profile, a.backboardd_program))
         markers = MARKERS[a.profile]
         if "RWA_TRACE_A2_CACHE" in report["flags"] and a.profile != "pr3-persist":
             markers += (MARKERS["pr3-persist"][1],)
