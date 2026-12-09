@@ -11,6 +11,7 @@
 #include <linux/string.h>
 #include <membuf.h>
 #include <time.h>
+#include <u-boot/schedule.h>
 #include <video.h>
 #include <video_console.h>
 
