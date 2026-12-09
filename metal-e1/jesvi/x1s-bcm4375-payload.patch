@@ -1,0 +1,170 @@
+diff --git a/userland/build.sh b/userland/build.sh
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -149,7 +149,19 @@
+ 
+ 
+ 
+-[ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
++if [ "${X1S_BCM4375_FW_STAGE:-0}" = 1 ]; then
++	if [ "${DEVICE:-}" != x1s ] || [ -n "${SHARE:-}" ] || [ "${WIFID-1}" = 0 ]; then
++		echo "X1S WIFI PACKAGE BLOCK: require DEVICE=x1s, private build, and WIFID enabled" >&2
++		exit 1
++	fi
++	WI_FI_JOB_PRESENT=
++	for job in $IOS_JOBS; do
++		[ "$job" != com.apple.wifid ] || WI_FI_JOB_PRESENT=1
++	done
++	[ -n "$WI_FI_JOB_PRESENT" ] || IOS_JOBS="$IOS_JOBS com.apple.wifid"
++else
++	[ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
++fi
+ # The S20+'s Bluetooth (bsd/dev/redwood_exynos_bt.c, bt=1): bluetoothd over the kernel's control
+ # com.apple.uart.bluetooth (H4), with BlueTool's stand-in (src/bluetool_stub.c); BT=0 leaves it out.
+ if [ "${BT-1}" != 0 ]; then
+@@ -833,7 +845,7 @@
+ # ... and the image of the Wi-Fi DSP, from /vendor/firmware_mnt/image of the same Android into ../fw-wifi
+ # (bsd/dev/redwood_wifi.c; 7.6 MB), with what the radio's firmware is sent once it runs: this phone's
+ # board data and the regulatory database (image/qca6750 there; 60 and 24 KB)
+-if [ -f ../fw-wifi/wpss.mdt ]; then
++if [ "${X1S_BCM4375_FW_STAGE:-0}" != 1 ] && [ -f ../fw-wifi/wpss.mdt ]; then
+ 	mkdir -p root/fw
+ 	install -m 0644 ../fw-wifi/wpss.mdt ../fw-wifi/wpss.b0[2-9] root/fw/
+ 	for f in bd_m20gl.elf regdb_xiaomi.bin; do
+@@ -854,7 +866,11 @@
+ # ... or the S20+'s Broadcom BCM4375 (bsd/dev/redwood_bcm4375.c, wifi_pcie=4), from the phone's /vendor/firmware
+ # into ../fw-wifi under these names: bcmdhd_sta.bin_b1, bcmdhd_clm.blob and the B1 NVRAMs (SEMCO's is this
+ # phone's, "Y2"; Murata's for wifi_nvram=1). 1.3 MB, the vendor's and not in the repository.
+-if [ -f ../fw-wifi/bcm4375-sta.bin ]; then
++if [ "${X1S_BCM4375_FW_STAGE:-0}" = 1 ]; then
++	python3 ./stage-x1s-bcm4375.py --board SM-G981B --redwood root --system "$IOS/rootfs" \
++		--module "${X1S_BCM4375_MODULE:?Select the module from this SM-G981B}" \
++		--firmware "${X1S_BCM4375_FW_DIR:?Set the private SM-G981B firmware directory}"
++elif [ -f ../fw-wifi/bcm4375-sta.bin ]; then
+ 	mkdir -p root/fw
+ 	# (and bcm4375B1-semco.hcd: the Bluetooth side's patchram, the phone's /vendor/firmware/bcm4375B1_semco.hcd,
+ 	# bsd/dev/redwood_exynos_bt.c)
+diff --git a/userland/stage-x1s-bcm4375.py b/userland/stage-x1s-bcm4375.py
+new file mode 100644
+--- /dev/null
++++ b/userland/stage-x1s-bcm4375.py
+@@ -0,0 +1,119 @@
++#!/usr/bin/env python3
++"""Stage only owner-supplied BCM4375 Wi-Fi firmware in a local Jesvi image build."""
++import argparse
++import os
++from pathlib import Path, PurePosixPath
++import plistlib
++import stat
++import sys
++
++FILES = {"bcm4375-sta.bin": 16 << 20, "bcm4375-clm.blob": 1 << 20}
++NVRAM = {m: f"bcm4375-nvram-{m}.txt" for m in ("semco", "murata")}
++JOB = "com.apple.wifid"
++
++
++def clean_dir(path):
++    if path.is_symlink() or not path.is_dir():
++        raise ValueError(f"expected a real local directory: {path.name}")
++
++
++def load_regular(path, maximum):
++    if path.is_symlink():
++        raise ValueError(f"refusing symbolic link: {path.name}")
++    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
++    with os.fdopen(fd, "rb") as f:
++        s = os.fstat(f.fileno())
++        if not stat.S_ISREG(s.st_mode) or not 0 < s.st_size <= maximum:
++            raise ValueError(f"invalid file type or size: {path.name}")
++        data = f.read(maximum + 1)
++        if len(data) != s.st_size:
++            raise ValueError(f"file changed while reading: {path.name}")
++        return data
++
++
++def check_job(redwood, system):
++    clean_dir(redwood / "LaunchDaemons")
++    job = plistlib.loads(load_regular(redwood / "LaunchDaemons" / (JOB + ".plist"), 1 << 20))
++    if not isinstance(job, dict) or job.get("Label") != JOB or job.get("Disabled"):
++        raise ValueError("generated com.apple.wifid job is absent, disabled or mislabeled")
++    if "_LimitLoadToDeviceTree" in job:
++        raise ValueError("wifid still has a device-tree launch condition; check local mkjobs output")
++    args = job.get("ProgramArguments")
++    program = job.get("Program") or (args[0] if isinstance(args, list) and args else "")
++    if not isinstance(program, str):
++        raise ValueError("wifid has no valid program")
++    relative = PurePosixPath(program)
++    if (not relative.is_absolute() or relative.name != "wifid" or
++            any(part == ".." for part in relative.parts)):
++        raise ValueError("generated job does not name a stock wifid executable")
++    binary = (system / relative.relative_to("/")).resolve(strict=True)
++    if not binary.is_relative_to(system) or not binary.is_file() or not binary.stat().st_size:
++        raise ValueError("wifid must resolve to a populated file inside the supplied iOS root")
++    # Don't copy Apple's binary: verify the staged root already contains it.
++    with binary.open("rb") as f:
++        magic = f.read(4)
++    if magic not in {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}:
++        raise ValueError("wifid is not a Mach-O binary in the supplied iOS root")
++
++
++def present(path):
++    return path.exists() or path.is_symlink()
++
++
++def stage(redwood, system, source, module):
++    for path in (redwood, system, source):
++        clean_dir(path)
++    system = system.resolve()
++    if source.resolve() in {redwood.resolve(), (redwood / "fw").resolve(), system}:
++        raise ValueError("supply a separate private firmware source directory")
++    check_job(redwood, system)
++    wanted = dict(FILES)
++    wanted[NVRAM[module]] = 128 << 10
++    payload = {name: load_regular(source / name, size) for name, size in wanted.items()}
++    fw = redwood / "fw"
++    if present(fw):
++        clean_dir(fw)
++    for name in ("network", "wpss.mdt", *(n for n in NVRAM.values() if n not in wanted)):
++        if present(fw / name):
++            raise ValueError(f"staging has incompatible Wi-Fi input {name}; use a clean Redwood staging tree")
++    for name, data in payload.items():
++        path = fw / name
++        if present(path) and load_regular(path, wanted[name]) != data:
++            raise ValueError(f"refusing to overwrite existing firmware: {name}")
++    fw.mkdir(exist_ok=True)
++    created = []
++    try:
++        for name, data in payload.items():
++            path = fw / name
++            if not present(path):
++                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
++                created.append(path)
++                with os.fdopen(fd, "wb") as f:
++                    f.write(data)
++    except OSError:
++        for path in reversed(created):
++            path.unlink(missing_ok=True)
++        raise
++    print(f"X1S WIFI PACKAGE: SM-G981B {module}; three BCM4375 files and stock wifid verified")
++    print(f"X1S WIFI PACKAGE: credentials not copied; approved kernel transport still required (donor wifi_nvram={int(module == 'murata')})")
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--board", choices=("SM-G981B",), required=True)
++    p.add_argument("--module", choices=NVRAM, required=True)
++    p.add_argument("--redwood", type=Path, required=True)
++    p.add_argument("--system", type=Path, required=True)
++    p.add_argument("--firmware", type=Path, required=True)
++    a = p.parse_args()
++    try:
++        stage(a.redwood, a.system, a.firmware, a.module)
++    except (OSError, ValueError, plistlib.InvalidFileException) as error:
++        # Do not print plist or calibration contents.
++        print(f"X1S WIFI PACKAGE BLOCK: {error}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
