@@ -1,0 +1,189 @@
+--- a/xnu/files/bsd/dev/redwood_exynos_sound.c
++++ b/xnu/files/bsd/dev/redwood_exynos_sound.c
+@@ -3597,6 +3597,154 @@
+ 	snd_log("%s", line);
+ }
+ 
++/*
++ * x1s probe: does the already configured direct ABOX path fetch silence?
++ * This is not playback bring-up. Do not power up AUD, configure clocks,
++ * re-route the ABOX, reconfigure the SysMMU, or touch an amplifier.
++ */
++#define X1S_PROBE_RING_RESERVE   0x10000ULL
++#define X1S_PROBE_MIN_POOL       (8ULL << 20)
++#define X1S_PROBE_RDMA(off)      (0x1300U + (off))
++
++static bool
++x1s_probe_ring(uint64_t phys, uint64_t size, uint64_t *ring)
++{
++	/* Inclusive 32-bit limit on the exclusive hardware end pointer. */
++	if (phys == 0 || size < X1S_PROBE_MIN_POOL ||
++	    ((phys | size) & (X1S_PROBE_RING_RESERVE - 1)) != 0 ||
++	    phys > UINT32_MAX || size > (uint64_t)UINT32_MAX + 1 - phys) {
++		return false;
++	}
++	*ring = phys + size - X1S_PROBE_RING_RESERVE;
++	return *ring + BUF_BYTES <= UINT32_MAX;
++}
++
++static bool
++x1s_probe_delta(uint32_t before, uint32_t after, uint64_t us, uint32_t *frames)
++{
++	uint32_t a = (((before >> 12) & 0xffff) << 4) + (before & 0xfff);
++	uint32_t b = (((after >> 12) & 0xffff) << 4) + (after & 0xfff);
++
++	if (!(before & (1U << 31)) || !(after & (1U << 31)) ||
++	    a >= BUF_BYTES || b >= BUF_BYTES || (a | b) % REDWOOD_AUDIO_FRAME ||
++	    us < 1000 || us > 50000) {
++		return false;
++	}
++	*frames = ((b + BUF_BYTES - a) % BUF_BYTES) / REDWOOD_AUDIO_FRAME;
++	/* Broad rate sanity check; scheduling noise cannot fake a clock fallback. */
++	return *frames != 0 && *frames <= (us * REDWOOD_AUDIO_RATE / 1000000) * 2;
++}
++
++static void
++x1s_probe_stop(volatile uint8_t *regs)
++{
++	uint32_t off = X1S_PROBE_RDMA(RDMA_CTRL0);
++
++	wr(regs, off, rd(regs, off) & ~1U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static volatile uint8_t * volatile x1s_probe_active;
++
++static void
++x1s_probe_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	static const uint32_t offsets[] = {
++		RDMA_CTRL0, RDMA_BUF_STR, RDMA_BUF_END, RDMA_BUF_OFFSET, RDMA_STR_POINT
++	};
++	uint32_t saved[sizeof(offsets) / sizeof(offsets[0])];
++	uint32_t prev, raw, frames = 0, total = 0, steps = 0, wifi_mode = 0, mode = 0;
++	uint64_t phys, ring, then, now;
++	vm_offset_t unused_virt;
++	size_t size;
++	volatile uint8_t *p, *regs, *iommu;
++	int16_t *silence;
++
++	PE_parse_boot_argn("snd_x1s_probe", &mode, sizeof(mode));
++	PE_parse_boot_argn("wifi_pcie", &wifi_mode, sizeof(wifi_mode));
++	if (wifi_mode != 0 || redwood_wifi_dma_pool(&phys, &unused_virt, &size) < 0 ||
++	    !x1s_probe_ring(phys, (uint64_t)size, &ring)) {
++		snd_log("snd-x1s: skip; Wi-Fi must be off and a reserved low DMA pool present\n");
++		return;
++	}
++	if (mode == 1) {
++		snd_log("snd-x1s: DMA pool preflight passed; no hardware access in mode 1\n");
++		return;
++	}
++	p = (volatile uint8_t *)ml_io_map(PMU_PHYS, 0x4000);
++	if (p == NULL || (rd(p, PMU_AUD_STATUS) & 0xf) != 1 ||
++	    (rd(p, PMU_ABOX_PAD) & PMU_ABOX_PAD_NORMAL) == 0 ||
++	    (rd(p, 0x31a0) & 1) != 0 || (rd(p, 0x3220) & 1) != 0) {
++		snd_log("snd-x1s: skip; AUD must already be on with pads released and DSP stopped\n");
++		return;
++	}
++	regs = (volatile uint8_t *)ml_io_map(ABOX_PHYS, 0x2000);
++	iommu = (volatile uint8_t *)ml_io_map(SYSMMU_PHYS, 0x9000);
++	if (regs == NULL || iommu == NULL || rd(iommu, MMU_CTRL) != 0 || rd(iommu, MMU_CTRL_VM) != 0) {
++		snd_log("snd-x1s: skip; cannot verify already untranslated ABOX DMA\n");
++		return;
++	}
++	if ((rd(regs, ABOX_SYSPOWER_STATUS) & 1) == 0 ||
++	    (rd(regs, ABOX_UAIF_CTRL0) & 5) != 5 ||
++	    rd(regs, ABOX_UAIF_CTRL1) != 0x1bcdf7dfU ||
++	    (rd(regs, ABOX_ROUTE_CTRL0) & (0xfU << (4 * UAIF_ID))) != (1U << (4 * UAIF_ID)) ||
++	    (rd(regs, ABOX_SPUS_CTRL_FC0) & 0xff000000U) != 0x03000000U) {
++		snd_log("snd-x1s: skip; donor's active four-slot UAIF2 route is absent\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
++		saved[i] = rd(regs, X1S_PROBE_RDMA(offsets[i]));
++	}
++	if ((saved[0] & 1) || (rd(regs, X1S_PROBE_RDMA(RDMA_STATUS)) & (1U << 31))) {
++		snd_log("snd-x1s: skip; RDMA3 is busy\n");
++		return;
++	}
++	silence = (int16_t *)ml_io_map_unmappable((vm_offset_t)ring, X1S_PROBE_RING_RESERVE, VM_WIMG_WCOMB);
++	if (silence == NULL) {
++		snd_log("snd-x1s: skip; cannot map the reserved ring\n");
++		return;
++	}
++	bzero(silence, BUF_BYTES);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	x1s_probe_active = regs;
++	wr(regs, X1S_PROBE_RDMA(RDMA_BUF_STR), (uint32_t)ring);
++	wr(regs, X1S_PROBE_RDMA(RDMA_BUF_END), (uint32_t)(ring + BUF_BYTES));
++	wr(regs, X1S_PROBE_RDMA(RDMA_BUF_OFFSET), PERIOD_BYTES);
++	wr(regs, X1S_PROBE_RDMA(RDMA_STR_POINT), (uint32_t)ring);
++	wr(regs, X1S_PROBE_RDMA(RDMA_CTRL0), (ABOX_FORMAT(16, 2) << 8) | (4U << 19) | 1U);
++	prev = rd(regs, X1S_PROBE_RDMA(RDMA_STATUS));
++	then = now_us();
++	for (unsigned i = 0; i < 12; i++) {
++		IOSleep(5);
++		raw = rd(regs, X1S_PROBE_RDMA(RDMA_STATUS));
++		now = now_us();
++		if (x1s_probe_delta(prev, raw, now - then, &frames)) {
++			total += frames;
++			steps++;
++		}
++		prev = raw;
++		then = now;
++	}
++	x1s_probe_stop(regs);
++	/* Never replace addresses under a live DMA engine. Even on a stop failure,
++	 * the device can at most fetch silence from the still-reserved probe ring. */
++	for (unsigned i = 0; i < 10 && (rd(regs, X1S_PROBE_RDMA(RDMA_STATUS)) & (1U << 31)); i++) {
++		IOSleep(1);
++	}
++	if ((rd(regs, X1S_PROBE_RDMA(RDMA_CTRL0)) & 1) != 0 ||
++	    (rd(regs, X1S_PROBE_RDMA(RDMA_STATUS)) & (1U << 31))) {
++		snd_log("snd-x1s: STOP NOT VERIFIED; ring remains reserved, end test without warm reboot\n");
++		return;
++	}
++	for (unsigned i = 1; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
++		wr(regs, X1S_PROBE_RDMA(offsets[i]), saved[i]);
++	}
++	wr(regs, X1S_PROBE_RDMA(RDMA_CTRL0), saved[0]);
++	x1s_probe_active = NULL;
++	snd_log("snd-x1s: silent RDMA3 %s; hardware frames=%u intervals=%u; stopped and restored\n",
++	    steps >= 2 ? "advanced" : "NOT proven", total, steps);
++}
++
+ /* ---- entry points --------------------------------------------------------------------------------------------- */
+ 
+ void
+@@ -3608,6 +3756,20 @@
+ 	size_t pool_size;
+ 	thread_t thread;
+ 
++	uint32_t probe_mode = 0;
++
++	/* Branch before legacy boot cleanup, watchdog, debug commands or devices. */
++	if (PE_parse_boot_argn("snd_x1s_probe", &probe_mode, sizeof(probe_mode)) && probe_mode != 0) {
++		PE_parse_boot_argn("snd", &on, sizeof(on));
++		if (on != 0 || probe_mode > 2) {
++			snd_log("snd-x1s: skip; choose probe mode 1 or 2 without snd\n");
++		} else if (kernel_thread_start_priority(x1s_probe_thread, NULL, 60, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			snd_log("snd-x1s: probe thread could not start\n");
++		}
++		return;
++	}
+ 	reset_reason_log();
+ 	{
+ 		/* whatever the boot-args: a Calliope left running by the last run is stopped first */
+@@ -3716,6 +3878,10 @@
+ void
+ redwood_exynos_sound_quiesce(void)
+ {
++	if (x1s_probe_active != NULL) {
++		x1s_probe_stop(x1s_probe_active);
++		return;
++	}
+ 	if (!started) {
+ 		return;
+ 	}
