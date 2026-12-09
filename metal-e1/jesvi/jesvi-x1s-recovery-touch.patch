@@ -75,9 +75,7 @@ index 0000000..1b3e120
 +	puts("PASS: Jesvi recovery geometry, orientation, and tap/release");
 +}
 diff --git a/xnuloader/build.sh b/xnuloader/build.sh
-old mode 100644
-new mode 100755
-index 924c703..b21285e
+index 924c703..b21285e 100755
 --- a/xnuloader/build.sh
 +++ b/xnuloader/build.sh
 @@ -66,7 +66,24 @@ if [ -n "${X1S_RECOVERY_MENU_TEST:-}" ] && { [ "${X1S_RECOVERY_MENU_TEST}" != 1
