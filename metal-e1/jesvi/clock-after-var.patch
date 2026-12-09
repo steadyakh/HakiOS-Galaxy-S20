@@ -1,0 +1,18 @@
+diff --git a/userland/src/init.c b/userland/src/init.c
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -1098,2 +1098,3 @@
+ #define TIME_MARK "/private/var/db/redwood-time"
++static int clock_data_mounted;
+ static void
+@@ -1151,2 +1152,2 @@
+-		clock_restore();
++		clock_data_mounted = 1;
+ 	}
+@@ -1918,2 +1919,6 @@
++	/* A RAM /var gets its saved-time marker only after restore_var(). */
++	if (clock_data_mounted) {
++		clock_restore();
++	}
+ 	default_wallpaper();
+ 	seed_phone();
