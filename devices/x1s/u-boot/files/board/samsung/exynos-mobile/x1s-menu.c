@@ -6,8 +6,8 @@
  *     packs it into the boot image's ramdisk as the HKUB entry "logo" (devices/x1s/mkbootimg.py --logo), a header
  *     "HKLG", u32 width, u32 height, then one byte of coverage (0 black .. 255 white) per pixel. Without it the
  *     screen has no logo and everything else works the same;
- *   - "x1smenu": the items of the environment's x1smenu_0 .. x1smenu_9 ("Title=command"), centred as a block, the
- *     chosen one on a grey bar; Volume Up/Down move, Power picks;
+ *   - "x1smenu": the items of the environment's x1smenu_0 .. x1smenu_9 ("Title=command"), drawn in a dark card, the
+ *     chosen one with a blue highlight; Volume Up/Down move, Power picks;
  *     nothing happens by itself: the computer can pick an item over USB meanwhile (x1spick, below);
  *   - "x1sbar N": the boot screen: the logo and a progress bar N percent full, nothing else (the console is sent to
  *     the serial line only by the menu items that boot, so no text is drawn over it).
@@ -241,34 +241,255 @@ static char titles[MAX_ITEMS][40];
 static char vars[MAX_ITEMS][16];
 static int nitems;
 
-#define ITEM_SCALE	2
-#define ITEM_Y		1225
-#define ITEM_STEP	132
-#define GREY		0xff3c3c3c
+/*
+ * Recovery is the shell for the existing actions, not a partition tool. The
+ * numeric slots and command strings remain owned by hakios-x1s.env.
+ */
+#define MENU_BLACK    0xff000000
+#define MENU_CARD     0xff1c1c1e
+#define MENU_DIVIDER  0xff333338
+#define MENU_SELECTED 0xff0d2944
+#define MENU_WHITE    0xfff5f5f7
+#define MENU_SECOND   0xffa9a9b2
+#define MENU_BLUE     0xff0a84ff
 
-/* the whole screen once (full), afterwards only the items: no flash of black on every key */
+enum menu_glyph {
+	GLYPH_BOOT, GLYPH_STORAGE, GLYPH_USB, GLYPH_TWRP,
+	GLYPH_RESTART, GLYPH_POWER, GLYPH_TOOLS, GLYPH_LOGS,
+};
+
+struct menu_style {
+	const char *description;
+	enum menu_glyph glyph;
+};
+
+static const struct menu_style menu_styles[] = {
+	{ "Start iOS from the phone", GLYPH_BOOT },
+	{ "Use the existing data volume", GLYPH_STORAGE },
+	{ "Boot from a connected computer", GLYPH_USB },
+	{ "Open your separate recovery", GLYPH_TWRP },
+	{ "Return to this menu", GLYPH_RESTART },
+	{ "Turn off the phone", GLYPH_POWER },
+	{ "Open the existing tools menu", GLYPH_TOOLS },
+	{ "Read the captured boot record", GLYPH_LOGS },
+};
+
+struct menu_geometry {
+	int left, right, top, step, end;
+};
+
+static struct menu_geometry menu_geometry(void)
+{
+	struct menu_geometry m;
+
+	m.left = vp->xsize * 9 / 100;
+	m.right = vp->xsize - m.left;
+	m.top = vp->ysize * 35 / 100;
+	m.step = vp->ysize * 47 / (100 * nitems);
+	if (m.step > vp->ysize / 13)
+		m.step = vp->ysize / 13;
+	m.end = m.top + m.step * nitems;
+	return m;
+}
+
+/* A clipped rounded card. Corners are decorative; the row has one stable
+ * rectangular interaction area across redraws.
+ */
+static void menu_card(int x0, int y0, int x1, int y1, int radius, u32 colour)
+{
+	int y, off, dy, inset;
+
+	if (radius > (x1 - x0) / 2)
+		radius = (x1 - x0) / 2;
+	if (radius > (y1 - y0) / 2)
+		radius = (y1 - y0) / 2;
+	for (y = y0; y < y1; y++) {
+		off = y - y0 < y1 - 1 - y ? y - y0 : y1 - 1 - y;
+		inset = 0;
+		if (off < radius) {
+			dy = radius - off - 1;
+			for (inset = radius; inset > 0; inset--) {
+				int dx = radius - inset + 1;
+
+				if (dx * dx + dy * dy > radius * radius)
+					break;
+			}
+		}
+		fill(x0 + inset, y, x1 - inset, y + 1, colour);
+	}
+}
+
+static void menu_box(int x, int y, int w, int h, int stroke)
+{
+	fill(x, y, x + w, y + stroke, MENU_BLUE);
+	fill(x, y + h - stroke, x + w, y + h, MENU_BLUE);
+	fill(x, y + stroke, x + stroke, y + h - stroke, MENU_BLUE);
+	fill(x + w - stroke, y + stroke, x + w, y + h - stroke, MENU_BLUE);
+}
+
+static void menu_line(int x, int y, int x1, int y1, int width, u32 colour)
+{
+	int dx = x1 > x ? x1 - x : x - x1;
+	int dy = y1 > y ? y1 - y : y - y1;
+	int sx = x < x1 ? 1 : -1, sy = y < y1 ? 1 : -1, error = dx - dy;
+
+	for (;;) {
+		int e2 = 2 * error;
+
+		fill(x, y, x + width, y + width, colour);
+		if (x == x1 && y == y1)
+			break;
+		if (e2 > -dy) {
+			error -= dy;
+			x += sx;
+		}
+		if (e2 < dx) {
+			error += dx;
+			y += sy;
+		}
+	}
+}
+
+/* Original vector marks, drawn with the same pixel primitives as the rest of
+ * the boot menu. No Apple assets or pretend status indicators.
+ */
+static void menu_glyph(enum menu_glyph glyph, int x, int y, int u)
+{
+	int k;
+
+	switch (glyph) {
+	case GLYPH_BOOT:
+		menu_box(x + 3 * u, y + u, 11 * u, 15 * u, u);
+		menu_line(x + 6 * u, y + 5 * u, x + 10 * u, y + 8 * u, u, MENU_BLUE);
+		menu_line(x + 10 * u, y + 8 * u, x + 6 * u, y + 11 * u, u, MENU_BLUE);
+		return;
+	case GLYPH_STORAGE:
+		menu_box(x + u, y + 3 * u, 15 * u, 11 * u, u);
+		fill(x + 3 * u, y + 10 * u, x + 12 * u, y + 11 * u, MENU_BLUE);
+		fill(x + 12 * u, y + 6 * u, x + 14 * u, y + 8 * u, MENU_BLUE);
+		return;
+	case GLYPH_USB:
+		menu_box(x + 2 * u, y + 3 * u, 13 * u, 10 * u, u);
+		fill(x, y + 14 * u, x + 17 * u, y + 15 * u, MENU_BLUE);
+		return;
+	case GLYPH_TWRP:
+		menu_box(x + 2 * u, y + 2 * u, 13 * u, 13 * u, u);
+		fill(x + 8 * u, y + 5 * u, x + 9 * u, y + 12 * u, MENU_BLUE);
+		fill(x + 5 * u, y + 8 * u, x + 12 * u, y + 9 * u, MENU_BLUE);
+		return;
+	case GLYPH_RESTART:
+		menu_line(x + 4 * u, y + 5 * u, x + 11 * u, y + 5 * u, u, MENU_BLUE);
+		menu_line(x + 11 * u, y + 5 * u, x + 14 * u, y + 8 * u, u, MENU_BLUE);
+		menu_line(x + 14 * u, y + 8 * u, x + 11 * u, y + 12 * u, u, MENU_BLUE);
+		menu_line(x + 11 * u, y + 12 * u, x + 4 * u, y + 12 * u, u, MENU_BLUE);
+		menu_line(x + 4 * u, y + 5 * u, x + 7 * u, y + 2 * u, u, MENU_BLUE);
+		menu_line(x + 4 * u, y + 5 * u, x + 7 * u, y + 8 * u, u, MENU_BLUE);
+		return;
+	case GLYPH_POWER:
+		menu_line(x + 8 * u, y + u, x + 8 * u, y + 8 * u, u, MENU_BLUE);
+		menu_line(x + 5 * u, y + 4 * u, x + 2 * u, y + 7 * u, u, MENU_BLUE);
+		menu_line(x + 2 * u, y + 7 * u, x + 2 * u, y + 11 * u, u, MENU_BLUE);
+		menu_line(x + 2 * u, y + 11 * u, x + 5 * u, y + 14 * u, u, MENU_BLUE);
+		menu_line(x + 5 * u, y + 14 * u, x + 11 * u, y + 14 * u, u, MENU_BLUE);
+		menu_line(x + 11 * u, y + 14 * u, x + 14 * u, y + 11 * u, u, MENU_BLUE);
+		menu_line(x + 14 * u, y + 11 * u, x + 14 * u, y + 7 * u, u, MENU_BLUE);
+		menu_line(x + 14 * u, y + 7 * u, x + 11 * u, y + 4 * u, u, MENU_BLUE);
+		return;
+	case GLYPH_LOGS:
+		menu_box(x + 3 * u, y + u, 11 * u, 15 * u, u);
+		for (k = 5; k <= 11; k += 3)
+			fill(x + 6 * u, y + k * u, x + 11 * u, y + (k + 1) * u, MENU_BLUE);
+		return;
+	case GLYPH_TOOLS:
+		for (k = 3; k <= 11; k += 4)
+			menu_card(x + k * u, y + 7 * u, x + (k + 3) * u, y + 10 * u, u, MENU_BLUE);
+		return;
+	}
+}
+
+static void menu_text_fit(int x, int y, int width, const char *value, int scale, u32 colour)
+{
+	char label[40];
+	int chars = width / (font->width * scale);
+
+	if (chars <= 0)
+		return;
+	if (chars > (int)sizeof(label) - 1)
+		chars = sizeof(label) - 1;
+	/* Prefer a single smaller line over truncation on a narrower panel. */
+	if ((int)strlen(value) > chars && scale > 1) {
+		chars = width / font->width;
+		scale = 1;
+		if (chars > (int)sizeof(label) - 1)
+			chars = sizeof(label) - 1;
+	}
+	snprintf(label, sizeof(label), "%.*s", chars, value);
+	text(x, y, label, scale, colour);
+}
+
+/* The whole screen once, then redraw just the card on selection changes. */
 static void draw_menu(int sel, bool full)
 {
-	int cw = font->width * ITEM_SCALE, ch = font->height * ITEM_SCALE, widest = 0, x0, i;
+	struct menu_geometry m = menu_geometry();
+	int pad = vp->xsize / 40, unit = vp->xsize / 340;
+	int radius = vp->xsize / 34, scale = vp->xsize >= 1000 ? 2 : 1;
+	int title_h = font->height * scale;
+	int xc = vp->xsize / 2, i, name_x;
 
-	if (full) {
-		fill(0, 0, vp->xsize, vp->ysize, 0xff000000);
-		draw_logo(LOGO_Y);
-		text_centred(2800, "USE VOL UP/DOWN BUTTONS TO NAV", 1, 0xffc8c8c8);
-		text_centred(2850, "AND POWER TO SELECT", 1, 0xffc8c8c8);
-		pill((vp->xsize - 400) / 2, 3000, (vp->xsize + 400) / 2, 3016, 0xffc8c8c8, 0);
+	if (unit < 1)
+		unit = 1;
+	if (17 * unit > m.step) {
+		unit = m.step / 17;
+		if (unit < 1)
+			unit = 1;
 	}
-	for (i = 0; i < nitems; i++)
-		if ((int)strlen(titles[i]) > widest)
-			widest = strlen(titles[i]);
-	x0 = (vp->xsize - widest * cw) / 2;
-	fill(0, ITEM_Y - 40, vp->xsize, ITEM_Y + nitems * ITEM_STEP + 40, 0xff000000);
-	for (i = 0; i < nitems; i++) {
-		int y = ITEM_Y + i * ITEM_STEP;
+	name_x = m.left + 2 * pad + 17 * unit;
+	if (full) {
+		int hero = 2 * unit, hy = vp->ysize * 10 / 100;
+		int footer = vp->ysize * 87 / 100;
 
-		if (i == sel)
-			pill(x0 - 48, y - 18, x0 + widest * cw + 48, y + ch + 18, GREY, 0);
-		text(x0, y, titles[i], ITEM_SCALE, 0xffffffff);
+		fill(0, 0, vp->xsize, vp->ysize, MENU_BLACK);
+		menu_glyph(GLYPH_TWRP, xc - 8 * hero, hy, hero);
+		text_centred(vp->ysize * 18 / 100, "HakiOS", scale, MENU_BLUE);
+		text_centred(vp->ysize * 22 / 100, "Recovery Menu", scale + 1, MENU_WHITE);
+		text_centred(vp->ysize * 28 / 100, "Boot options and diagnostics", 1, MENU_SECOND);
+		text_centred(footer, "Volume Up / Down to move", 1, MENU_SECOND);
+		text_centred(footer + font->height + pad / 3, "Power to select", 1, MENU_SECOND);
+	}
+	menu_card(m.left, m.top, m.right, m.end, radius, MENU_CARD);
+	for (i = 0; i < nitems; i++) {
+		int index = vars[i][8] - '0';
+		const struct menu_style *style = index >= 0 && index < (int)ARRAY_SIZE(menu_styles) ?
+						 &menu_styles[index] : NULL;
+		int y = m.top + i * m.step, mid = y + m.step / 2;
+		int name_y = mid - title_h / 2;
+		int arrow = m.right - pad - unit * 3;
+		const char *title = index == 6 && !strcmp(titles[i], "More...") ?
+				    "Advanced Utilities" : titles[i];
+		bool subtitle = style && m.step > title_h + font->height + 8;
+
+		if (i == sel) {
+			int inset = pad / 4;
+
+			menu_card(m.left + inset, y + inset, m.right - inset,
+				  y + m.step - inset, radius, MENU_SELECTED);
+			fill(m.left + 2 * inset, mid - 4 * unit, m.left + 3 * inset,
+			     mid + 4 * unit, MENU_BLUE);
+		} else if (i > 0 && i - 1 != sel) {
+			fill(name_x, y, m.right - pad, y + 2, MENU_DIVIDER);
+		}
+		menu_glyph(style ? style->glyph : GLYPH_TOOLS, m.left + pad,
+			   mid - 8 * unit, unit);
+		if (subtitle)
+			name_y = mid - (title_h + font->height + 8) / 2;
+		menu_text_fit(name_x, name_y, arrow - pad - name_x, title, scale, MENU_WHITE);
+		if (subtitle)
+			menu_text_fit(name_x, name_y + title_h + 8, arrow - pad - name_x,
+				      style->description, 1, MENU_SECOND);
+		menu_line(arrow, mid - 2 * unit, arrow + 2 * unit, mid, unit,
+			  i == sel ? MENU_BLUE : MENU_SECOND);
+		menu_line(arrow + 2 * unit, mid, arrow, mid + 2 * unit, unit,
+			  i == sel ? MENU_BLUE : MENU_SECOND);
 	}
 	show();
 }
