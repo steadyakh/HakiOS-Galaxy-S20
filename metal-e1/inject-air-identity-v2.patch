@@ -1,0 +1,178 @@
+diff --git a/userland/src/inject.c b/userland/src/inject.c
+index 0f2fa60..7547aa0 100644
+--- a/userland/src/inject.c
++++ b/userland/src/inject.c
+@@ -32,6 +32,8 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <mach/mach.h>
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
+ #include <mach/mach_time.h>
+ #include <notify.h>
+ #include "../../tools/aod/state.h"
+@@ -1415,6 +1417,8 @@ micros(uint64_t absolute)
+ 	return absolute * timebase.numer / timebase.denom / 1000;
+ }
+ 
++static void air_observe_identity(const char *phase);
++
+ static void *
+ input_thread(__unused void *arg)
+ {
+@@ -1438,9 +1442,11 @@ input_thread(__unused void *arg)
+ 	device = open(REDWOOD_TOUCH_DEVICE, O_RDONLY);
+ 	if (device < 0) {
+ 		say("redwood: input: %s: %s\n", REDWOOD_TOUCH_DEVICE, strerror(errno));
++		air_observe_identity("input-open-failed");
+ 		return NULL;
+ 	}
+ 	sleep(3);                       /* let backboardd get as far as starting its event server */
++	air_observe_identity("input-after-wait");
+ 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
+ 		/* this waits until the server (this very program) answers */
+ 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+@@ -1825,13 +1831,134 @@ camera_rear_by_default(void)
+ 
+ #include "statusbar_shift.h"
+ 
++/* Test 369: a passive observer, installed only in backboardd. */
++static const char *
++air_observe_flag(const char *name)
++{
++	const char *value = getenv(name);
++	if (!value)
++		return "unset";
++	if (!strcmp(value, "true") || !strcmp(value, "false"))
++		return value;
++	size_t n = strnlen(value, 17);
++	return n > 0 && n <= 16 && strspn(value, "0123456789") == n ? value : "other";
++}
++
++static const char *
++air_observe_uuid(const struct mach_header_64 *mh, char hex[33])
++{
++	if (mh->sizeofcmds > (1u << 20) ||
++	    mh->ncmds > mh->sizeofcmds / sizeof(struct load_command))
++		return "unavailable";
++
++	const uint8_t *pos = (const uint8_t *)(mh + 1);
++	size_t left = mh->sizeofcmds;
++	for (uint32_t i = 0; i < mh->ncmds; i++) {
++		struct load_command lc;
++		if (left < sizeof(lc))
++			return "unavailable";
++		memcpy(&lc, pos, sizeof(lc));
++		if (lc.cmdsize < sizeof(lc) || lc.cmdsize > left)
++			return "unavailable";
++		if (lc.cmd == LC_UUID) {
++			static const char digits[] = "0123456789abcdef";
++			struct uuid_command uuid;
++			if (lc.cmdsize < sizeof(uuid))
++				return "unavailable";
++			memcpy(&uuid, pos, sizeof(uuid));
++			for (size_t j = 0; j < sizeof(uuid.uuid); j++) {
++				hex[2 * j] = digits[uuid.uuid[j] >> 4];
++				hex[2 * j + 1] = digits[uuid.uuid[j] & 15];
++			}
++			hex[32] = 0;
++			return hex;
++		}
++		pos += lc.cmdsize;
++		left -= lc.cmdsize;
++	}
++	return "no-lc-uuid";
++}
++
++/* dladdr() on data avoids arm64e function-pointer authentication and
++ * identifies the actual mapped injector, even if it came from another path. */
++static const char air_injector_marker[] = "RWA INJECT ID v2";
++
++static void
++air_observe_identity(const char *phase)
++{
++	int saved_errno = errno;
++	Dl_info self = {0};
++	char uuid[33];
++	const char *id = "unavailable", *path = "-";
++
++	if (dladdr(air_injector_marker, &self) && self.dli_fbase) {
++		const struct mach_header_64 *mh = self.dli_fbase;
++		if (self.dli_fname)
++			path = self.dli_fname;
++		if (mh->magic == MH_MAGIC_64)
++			id = air_observe_uuid(mh, uuid);
++	}
++	m2m_log('I', "DEV", "%s proc=backboardd pid=%ld phase=%s path=%s uuid=%s",
++	    air_injector_marker, (long)getpid(), phase, path, id);
++	errno = saved_errno;
++}
++
++static void
++air_observe_image(const struct mach_header *mh, intptr_t vmaddr_slide)
++{
++	(void)vmaddr_slide;
++	if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_DYLIB)
++		return;
++#ifdef MH_DYLIB_IN_CACHE
++	/* The AIR payload is a separate dylib, not part of the system cache. */
++	if (mh->flags & MH_DYLIB_IN_CACHE)
++		return;
++#endif
++	int saved_errno = errno;
++	Dl_info image = {0};
++	if (dladdr((const void *)mh, &image) != 0 && image.dli_fname &&
++	    image.dli_fbase == (const void *)mh) {
++		const char *name = strrchr(image.dli_fname, '/');
++		if (strcmp(name ? name + 1 : image.dli_fname, "libredwoodair.dylib") == 0) {
++			char uuid[33];
++			const char *id = air_observe_uuid((const struct mach_header_64 *)mh, uuid);
++			size_t len = strlen(image.dli_fname);
++			/* Use the established m2m transport (including its stdout fallback). */
++			m2m_log('I', "DEV", "RWA AIR OBSERVE v2 proc=backboardd pid=%ld event=loaded uuid=%s path=%.*s",
++			    (long)getpid(), id, 512, image.dli_fname);
++			for (size_t offset = 512; offset < len; offset += 512) {
++				m2m_log('I', "DEV", "RWA AIR OBSERVE v2 proc=backboardd pid=%ld event=path-cont uuid=%s offset=%zu path=%.*s",
++				    (long)getpid(), id, offset, 512, image.dli_fname + offset);
++			}
++		}
++	}
++	errno = saved_errno;
++}
++
++static void
++air_observe_start(void)
++{
++	int saved_errno = errno;
++	m2m_log('I', "DEV", "RWA AIR OBSERVE v2 proc=backboardd pid=%ld event=startup persist=%s trace=%s async=%s eager=%s prewarm=%s",
++	    (long)getpid(), air_observe_flag("RWA_PERSIST_SHADER_CACHE"),
++	    air_observe_flag("RWA_TRACE_A2_CACHE"), air_observe_flag("RWA_ASYNC_MIN"),
++	    air_observe_flag("RWA_EAGER"), air_observe_flag("RWA_PREWARM_A2"));
++	/* dyld calls back for images already present and images added later. */
++	_dyld_register_func_for_add_image(air_observe_image);
++	errno = saved_errno;
++}
++
+ __attribute__((constructor))
+ static void
+ redwood_init(void)
+ {
+ 	const char *name = getprogname();
++	if (name && strcmp(name, "backboardd") == 0)
++		air_observe_identity("ctor-enter");
+ 	size_t length = 0;
+ 	const void *cache = _dyld_get_shared_cache_range(&length);
++	if (name && strcmp(name, "backboardd") == 0 && cache == NULL)
++		air_observe_identity("ctor-no-shared-cache");
+ 
+ 	if (name == NULL || cache == NULL) {
+ 		return;
+@@ -1898,6 +2025,8 @@ redwood_init(void)
+ 				say("redwood: caenv: %s=%s for the window server\n", setting, equals + 1);
+ 			}
+ 		}
++		/* Capture effective values after the existing caenv= overrides. */
++		air_observe_start();
+ 		brightness_telemetry_fixes();
+ 		opengl_es();
+ 		window_server_fixes();
