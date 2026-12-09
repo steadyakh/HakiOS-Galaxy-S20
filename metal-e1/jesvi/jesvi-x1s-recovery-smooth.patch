@@ -1,0 +1,261 @@
+diff --git a/tools/x1s/mk-recovery-font.py b/tools/x1s/mk-recovery-font.py
+new file mode 100644
+index 0000000..2d8e56c
+--- /dev/null
++++ b/tools/x1s/mk-recovery-font.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python3
++"""Bake a local open font into compact, antialiased 4-bit EFI glyphs."""
++import argparse
++from pathlib import Path
++
++from PIL import Image, ImageDraw, ImageFont
++
++
++def bake(path, label, output):
++    font = ImageFont.truetype(path, 40)
++    metrics = []
++    blob = bytearray()
++    for cp in range(32, 127):
++        ch = chr(cp)
++        x0, y0, x1, y1 = font.getbbox(ch, anchor="ls")
++        w, h = x1 - x0, y1 - y0
++        adv = round(font.getlength(ch) * 16)
++        metrics.append((len(blob), x0, y0, w, h, adv))
++        if not w or not h:
++            continue
++        im = Image.new("L", (w, h))
++        ImageDraw.Draw(im).text((-x0, -y0), ch, fill=255, font=font, anchor="ls")
++        mask = [(v + 8) // 17 for v in im.tobytes()]
++        if len(mask) & 1:
++            mask.append(0)
++        blob.extend(a | (b << 4) for a, b in zip(mask[::2], mask[1::2]))
++    output.append(f"static const struct recovery_aa_glyph recovery_aa_{label}[95] = {{")
++    output.extend("    {" + ", ".join(map(str, t)) + "}," for t in metrics)
++    output.append("};")
++    output.append(f"static const uint8_t recovery_aa_{label}_pixels[] = {{")
++    output.extend("    " + ", ".join(map(str, blob[i:i+24])) + "," for i in range(0, len(blob), 24))
++    output.append("};")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("regular", help="local Liberation Sans Regular TTF")
++    parser.add_argument("bold", help="local Liberation Sans Bold TTF")
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    output = ["/* Generated locally; do not add TTFs or this header to the repo. */"]
++    bake(args.regular, "regular", output)
++    bake(args.bold, "bold", output)
++    temp = args.output.with_suffix(".tmp")
++    temp.write_text("\n".join(output) + "\n", encoding="ascii")
++    temp.replace(args.output)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/xnuloader/x1s_recovery_aa.h b/xnuloader/x1s_recovery_aa.h
+new file mode 100644
+index 0000000..f6650b6
+--- /dev/null
++++ b/xnuloader/x1s_recovery_aa.h
+@@ -0,0 +1,70 @@
++/* The font header is generated offline, so firmware needs no font library. */
++struct recovery_aa_glyph {
++	uint16_t offset;
++	int8_t x, y;
++	uint8_t w, h;
++	uint16_t advance; /* 1/16 source pixel */
++};
++#include "x1s_recovery_font_gen.h"
++
++static const struct recovery_aa_glyph *
++recovery_aa_glyph(unsigned char c, int bold)
++{
++	if (c < 32 || c > 126) c = '?';
++	return &(bold ? recovery_aa_bold : recovery_aa_regular)[c-32];
++}
++
++static unsigned
++recovery_aa_alpha(const struct recovery_aa_glyph *g, const uint8_t *mask, int x, int y)
++{
++	if (x < 0 || y < 0 || x >= g->w || y >= g->h) return 0;
++	unsigned i = (unsigned)y*g->w + (unsigned)x;
++	return (mask[g->offset+i/2] >> (4*(i&1))) & 15;
++}
++
++static int
++recovery_aa_width(const char *s, int size, int bold)
++{
++	int units = 0;
++	for (; *s; s++) units += recovery_aa_glyph((unsigned char)*s,bold)->advance;
++	return (units*size + 639)/640;
++}
++
++static void
++recovery_aa_text(int x, int y, const char *s, int size, uint32_t rgb, int bold)
++{
++	int pen = 0, baseline = y + size*4/5;
++	const uint8_t *mask = bold ? recovery_aa_bold_pixels : recovery_aa_regular_pixels;
++	uint32_t fg = menu_rgb(rgb);
++	for (; *s; s++) {
++		const struct recovery_aa_glyph *g = recovery_aa_glyph((unsigned char)*s,bold);
++		int ox=x+(pen*size+320)/640 + g->x*size/40, oy=baseline+g->y*size/40;
++		pen += g->advance;
++		if (!g->w || !g->h) continue;
++		int w=(g->w*size+39)/40, h=(g->h*size+39)/40;
++		for (int j=0; j<h; j++) {
++			int py=oy+j;
++			if (py < 0 || py >= (int)SCREEN.height) continue;
++			unsigned yy=(unsigned)j*40*16/size, fy=yy&15;
++			uint32_t row_y=menu_output_height ? (uint32_t)py*menu_output_height/SCREEN.height : (uint32_t)py;
++			uint32_t *row=(uint32_t *)(uintptr_t)(SCREEN.base+(uint64_t)row_y*SCREEN.stride);
++			for (int i=0; i<w; i++) {
++				int px=ox+i;
++				if (px < 0 || px >= (int)SCREEN.width) continue;
++				unsigned xx=(unsigned)i*40*16/size, fx=xx&15;
++				unsigned ax=xx>>4, ay=yy>>4;
++				unsigned top=recovery_aa_alpha(g,mask,ax,ay)*(16-fx)+recovery_aa_alpha(g,mask,ax+1,ay)*fx;
++				unsigned bot=recovery_aa_alpha(g,mask,ax,ay+1)*(16-fx)+recovery_aa_alpha(g,mask,ax+1,ay+1)*fx;
++				unsigned a=(top*(16-fy)+bot*fy+8)/16; /* 0..240 */
++				if (!a) continue;
++				uint32_t col=menu_output_width ? (uint32_t)px*menu_output_width/SCREEN.width : (uint32_t)px;
++				uint32_t dst=row[col], blend=0;
++				for (int shift=0; shift<=16; shift+=8) {
++					unsigned ch=(((fg>>shift)&255)*a+((dst>>shift)&255)*(240-a)+120)/240;
++					blend |= (uint32_t)ch<<shift;
++				}
++				row[col]=blend;
++			}
++		}
++	}
++}
+diff --git a/xnuloader/x1s_recovery_screen.h b/xnuloader/x1s_recovery_screen.h
+index 2f9f6ae..d5b8e8a 100644
+--- a/xnuloader/x1s_recovery_screen.h
++++ b/xnuloader/x1s_recovery_screen.h
+@@ -58,54 +58,21 @@ recovery_glyph(int x, int y, int s, int icon, uint32_t bg)
+ 	}
+ }
+ 
+-/* Use the existing licensed loader font, with proportional spacing rather
+- * than the console's fixed cells. No iOS font or artwork is packaged. */
+-static int
+-recovery_glyph_width(unsigned char c, int *left)
+-{
+-	const unsigned char *glyph = menu_font + c*16;
+-	unsigned cols = 0;
+-	for (int i=0; i<16; i++) cols |= glyph[i];
+-	*left = 0;
+-	if (!cols) return 4;
+-	while (!(cols & 1u)) { cols >>= 1; (*left)++; }
+-	int width = 0;
+-	for (; cols; cols >>= 1) width++;
+-	return width + 2;
+-}
++/* A generated antialiased font keeps this visual skin independent of the
++ * main loader's console font and provides regular and bold faces. */
++#include "x1s_recovery_aa.h"
+ 
+ static int
+-recovery_text_width(const char *s, int scale)
+-{
+-	int left, width = 0;
+-	for (; *s; s++) width += recovery_glyph_width((unsigned char)*s,&left);
+-	return width * scale;
+-}
+-
+-static void
+-recovery_text(int x, int y, const char *s, int scale, uint32_t rgb)
++recovery_fit(const char *s, int size, int width, int bold)
+ {
+-	for (; *s; s++) {
+-		int left;
+-		int width = recovery_glyph_width((unsigned char)*s,&left);
+-		char glyph[2] = { *s, 0 };
+-		menu_text(x-left*scale,y,glyph,scale,rgb);
+-		x += width*scale;
+-	}
++	while (size > 1 && recovery_aa_width(s,size,bold) > width) size--;
++	return size;
+ }
+ 
+ static void
+-recovery_center(int y, const char *s, int scale, uint32_t rgb)
+-{
+-	recovery_text(((int)SCREEN.width-recovery_text_width(s,scale))/2,y,s,scale,rgb);
+-}
+-
+-static int
+-recovery_fit(const char *s, int scale, int width)
++recovery_center(int y, const char *s, int size, uint32_t rgb, int bold)
+ {
+-	while (scale > 1 && recovery_text_width(s, scale) > width)
+-		scale--;
+-	return scale;
++	recovery_aa_text(((int)SCREEN.width-recovery_aa_width(s,size,bold))/2,y,s,size,rgb,bold);
+ }
+ 
+ static int
+@@ -115,27 +82,29 @@ recovery_draw(int selected, const char *banner, int usb, int usb_ok)
+ 	struct recovery_layout l;
+ 	if (!recovery_layout_make(&l, w, h)) return 0;
+ 	int k = l.scale, inset = l.row[0].x, ico = w * 13 / 100;
++	int title = w*10/100, body = w*42/1000, small = w*34/1000;
++	int strong = w*47/1000;
+ 	const char *heading = usb ? "Boot Logs (USB)" : "Recovery Menu";
+ 	menu_fill(0,0,w,h,0,0);
+ 	recovery_glyph((w-ico)/2,l.icon_y,ico,usb ? 1 : 3,0);
+-	recovery_center(l.heading_y,heading,recovery_fit(heading,3*k,w-2*inset),RWHITE);
++	recovery_center(l.heading_y,heading,recovery_fit(heading,title,w-2*inset,1),RWHITE,1);
+ 	if (usb) {
+-		recovery_center(l.subtitle_y, usb_ok ? "Connect to your computer." : "USB could not be started.", k, RGRAY);
++		recovery_center(l.subtitle_y, usb_ok ? "Connect to your computer." : "USB could not be started.", body, RGRAY,0);
+ 		struct recovery_rect r = l.back;
+ 		menu_fill(r.x,r.y,r.w,r.h,RCARD,l.radius);
+-		recovery_center(r.y+r.h/2-12*k,"Back",recovery_fit("Back",2*k,r.w),RBLUE);
++		recovery_center(r.y+r.h/2-12*k,"Back",strong,RBLUE,1);
+ 		if (usb_ok) {
+-			recovery_center(h*42/100,"Read-only diagnostics",k,RWHITE);
+-			recovery_center(h*47/100,"oem menulog: current boot",k,RGRAY);
+-			recovery_center(h*51/100,"oem lastlog: saved boot",k,RGRAY);
+-			recovery_center(h*55/100,"Then retrieve with get_staged",k,RGRAY);
++			recovery_center(h*42/100,"Read-only diagnostics",body,RWHITE,0);
++			recovery_center(h*47/100,"oem menulog: current boot",small,RGRAY,0);
++			recovery_center(h*51/100,"oem lastlog: saved boot",small,RGRAY,0);
++			recovery_center(h*55/100,"Then retrieve with get_staged",small,RGRAY,0);
+ 		}
+-		recovery_center(h*92/100,"Power: Back",k,RGRAY);
++		recovery_center(h*92/100,"Power: Back",small,RGRAY,0);
+ 	} else {
+-		recovery_center(l.subtitle_y,"Choose how to start HakiOS or",k,RWHITE);
+-		recovery_center(l.subtitle_y+19*k,"view boot diagnostics.",k,RWHITE);
+-		recovery_text(inset+w/40,l.row[0].y-21*k,"STARTUP & DIAGNOSTICS",k,RGRAY);
+-		recovery_text(inset+w/40,l.row[2].y-21*k,"RESTART & POWER",k,RGRAY);
++		recovery_center(l.subtitle_y,"Choose how to start HakiOS or",body,RWHITE,0);
++		recovery_center(l.subtitle_y+body*6/5,"view boot diagnostics.",body,RWHITE,0);
++		recovery_aa_text(inset+w/40,l.row[0].y-small*3/2,"STARTUP & DIAGNOSTICS",small,RGRAY,0);
++		recovery_aa_text(inset+w/40,l.row[2].y-small*3/2,"RESTART & POWER",small,RGRAY,0);
+ 		struct recovery_rect r = l.row[0];
+ 		menu_fill(r.x,r.y,r.w,r.h*2,RCARD,l.radius);
+ 		r = l.row[2];
+@@ -149,15 +118,15 @@ recovery_draw(int selected, const char *banner, int usb, int usb_ok)
+ 				menu_fill(r.x+4*k,mid-9*k,2*k,18*k,RBLUE,k);
+ 			}
+ 			recovery_glyph(r.x+w/21,mid-w/30,w/15,i,bg);
+-			recovery_text(tx,mid-21*k,recovery_title[i],recovery_fit(recovery_title[i],2*k,chevron-tx-8*k),RWHITE);
+-			recovery_text(tx,mid+3*k,recovery_detail[i],recovery_fit(recovery_detail[i],k,chevron-tx-8*k),RGRAY);
++			recovery_aa_text(tx,mid-strong,recovery_title[i],recovery_fit(recovery_title[i],strong,chevron-tx-8*k,1),RWHITE,1);
++			recovery_aa_text(tx,mid+2*k,recovery_detail[i],recovery_fit(recovery_detail[i],small,chevron-tx-8*k,0),RGRAY,0);
+ 			recovery_line(chevron,mid-5*k,chevron+5*k,mid,2*k,0x797980);
+ 			recovery_line(chevron+5*k,mid,chevron,mid+5*k,2*k,0x797980);
+ 		}
+ 		menu_fill(l.row[0].x+w*16/100,l.row[1].y,l.row[0].w-w*20/100,k,0x343437,0);
+ 		if (banner != NULL && *banner)
+-			recovery_center(h*85/100,banner,recovery_fit(banner,k,w-2*inset),0xffd60a);
+-		recovery_center(h*92/100,"Volume: Move     Power: Select",k,RGRAY);
++			recovery_center(h*85/100,banner,recovery_fit(banner,small,w-2*inset,0),0xffd60a,0);
++		recovery_center(h*92/100,"Volume: Move     Power: Select",small,RGRAY,0);
+ 	}
+ 	menu_flush();
+ 	return 1;
