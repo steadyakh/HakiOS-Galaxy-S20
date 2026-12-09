@@ -159,7 +159,7 @@ index bcb10e5..6bcfa51 100644
     if (min_instrs < 0) {
        const char *e = getenv("RWA_ASYNC_MIN");
 diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
-index 43791df..a40f88d 100644
+index 47de955..9040f92 100644
 --- a/src/gallium/drivers/panfrost/pan_disk_cache.c
 +++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
 @@ -38,6 +38,9 @@
@@ -191,8 +191,8 @@ index 43791df..a40f88d 100644
        for (size_t i = 0; i < sizeof(*key); i++)
           snprintf(variant_hex + 2 * i, 3, "%02x", (unsigned)variant[i]);
        fprintf(stderr,
--              "RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu\n",
-+              "RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu backend=%s\n",
+-              "x1s-ul: RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu\n",
++              "x1s-ul: RWA A2Xghfc compiled-cache lookup=%s key=%s nir=%s variant=%s bytes=%zu backend=%s\n",
                buffer ? "hit" : "miss", disk_hex, nir_hex, variant_hex,
 -              buffer ? size : (size_t)0);
 +              buffer ? size : (size_t)0, rwa_disk_cache_backend(cache));
