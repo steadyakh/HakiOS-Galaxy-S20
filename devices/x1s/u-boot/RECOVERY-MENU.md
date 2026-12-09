@@ -4,15 +4,28 @@ This updates the existing **x1s U-Boot menu in BOOT**. It is not an alternate An
 
 ## What the menu can do
 
-The graphical list has Boot iOS from storage, Boot iOS (writable), HakiOS over USB, Restart into TWRP, Restart, Power off, Advanced Utilities, and Boot logs. The original slots 0–6 and their commands remain unchanged. The new slot 7 reads the current U-Boot console. Advanced Utilities opens the existing tools menu; the obsolete keyboard-less Shell entry is replaced by Boot logs. No erase, partitioning, iCloud/Finder restore, root security, or SSH actions are added. Use only a boot entry that already works in the known-good local package.
+The home page has Boot iOS from storage, Boot iOS (writable), HakiOS over USB, Advanced Utilities, and Restart & Power. **Restart into TWRP**, Restart, and Power off are under **Restart & Power**, not on the home screen. Hardware Tools, Boot logs, and Save Diagnostics to Computer are under **Advanced Utilities**. Save Diagnostics is shown only when the USB gadget registered. Existing Fastboot indices 0–7 still select the same actions directly. The obsolete keyboard-less Shell item in the existing text utilities is replaced by Boot logs. No erase, partitioning, iCloud/Finder restore, root security, or SSH actions are added. Use only a boot entry that already works in the known-good local package.
 
-**Entry:** turn the phone on normally with the compatible BOOT installed. That U-Boot's existing `bootcmd` opens the menu and waits; it does not auto-start iOS. To return from iOS, use the normal restart if the local build supports it. **TWRP:** use your existing Samsung recovery button sequence, just as before, or use **Restart into TWRP** from the menu (the existing `restart recovery` command). Verify both separately on the phone. Do not replace the recovery partition.
+**Entry:** turn the phone on normally with the compatible BOOT installed. That U-Boot's existing `bootcmd` opens the menu and waits; it does not auto-start iOS. To return from iOS, use the normal restart if the local build supports it. **TWRP:** use your existing Samsung recovery button sequence, just as before, or use **Restart & Power → Restart into TWRP** from the menu (the existing `restart recovery` command). Verify both separately on the phone. Do not replace the recovery partition.
 
 With buttons, Volume Up/Down move the highlight and Power opens the selected action. Optional menu touch is default-off. In the touch experiment, a clean tap highlights a row and Power confirms it; touch alone does not boot/restart. Some panel, rail, or I2C mismatches fall back to buttons. See [MENU-TOUCH.md](MENU-TOUCH.md) for the separate touch test.
 
-Boot logs opens the current console recording, newest retained page first. Buttons page through it and Power returns. The viewer does not write storage, consume the existing capture, or claim to save the last iOS crash across reboot. To keep a copy use the existing U-Boot console export from a connected PC. For prior iOS logs the [BOOT-LOGS.md](BOOT-LOGS.md) notes distinguish the live Jesvi loader's separately supported saved-log path from the U-Boot menu.
+Boot logs opens the current console recording, newest retained page first. Buttons page through it and Power returns. The viewer does not write storage, consume the existing capture, or claim to save the last iOS crash across reboot. To keep a copy, open **Advanced Utilities → Save Diagnostics to Computer**, connect a data cable, and run `fastboot oem console > hakios-boot.log 2>&1` on the computer. Press Power on Back to return. The export is current U-Boot only; unrelated Fastboot commands are refused while this page is open. For prior iOS logs the [BOOT-LOGS.md](BOOT-LOGS.md) notes distinguish the live Jesvi loader's separately supported saved-log path from the U-Boot menu.
 
-## Codex build and isolated test
+## Codex: one command to make the BOOT candidate
+
+Run this from the menu checkout on the same build computer. Use the exact last successful raw BOOT and its previously recorded digest. The work directory and candidate filename must not exist. The default UEFI revision is the published x1s pin; use `--uefi-rev` only if the verified local baseline used a different revision.
+
+```sh
+python3 devices/x1s/prepare-menu-boot.py \
+  --baseline "$LAST_BOOTABLE" --baseline-sha256 "$LAST_BOOTABLE_SHA" \
+  --uefi "$HAKIOS_UEFI" --work-dir "$NEW_UBOOT_WORKDIR" \
+  --candidate "$NEW_MENU_BOOT"
+```
+
+This builds the first, buttons-only ARM candidate, rejects a baseline that does not contain the existing x1s menu, and verifies the unchanged local payload and DTB before returning. It never flashes. The test image is intentionally **not** bundled with unverified Wi-Fi, audio or graphics patches.
+
+## Manual build and isolated phone test
 
 1. Use the last successful SM-G981B BOOT with the working init-only scale patch. Save a local copy and record its SHA-256. Confirm the installed TWRP still starts independently before changing anything.
 2. Use the same known-good x1s U-Boot and HakiOS UEFI upstream revisions as the baseline. Set `HAKIOS_UEFI` to that checkout and set `U_BOOT` to a **fresh nonexistent directory**: `build.sh` only overlays the source and applies `x1s.patch` on first clone. Build `devices/x1s/u-boot/build.sh` with the existing AArch64 toolchain. This first test leaves menu touch off.
