@@ -38,6 +38,23 @@ sha256sum "$TEST363_BOOT" "$CANDIDATE"
 
 If the local tree lacks the v1 Jesvi changes, apply the verified [v1 Jesvi patch](jesvi-x1s-recovery-menu.patch) first, after a dry run; do not apply it twice. If any check fails, stop and rebase against local files rather than using the public donor for the phone. Require `PASS: only XNUP loader.efi and Android boot ID may differ`. Use only the established TWRP **BOOT-only** flash/readback flow and preserve the verified rollback image. Do not use fastboot writes or the Jesvi full-install ZIP. Keep Wi-Fi, audio, graphics and other experiments out of this build.
 
+### Use the smooth HTML-style font (recommended)
+
+After applying the v2 touch patch and **before** the loader build, also apply [the smooth-font patch](jesvi-x1s-recovery-smooth.patch). Generate its font header from local Liberation Sans files with Python 3 and Pillow (e.g. WSL packages `python3-pil`, `fontconfig`, `fonts-liberation`). Confirm both font matches really are Liberation Sans; alternatively set the two paths explicitly from your local font installation. Do not distribute the generated header, TTF files, or any iOS font.
+
+```bash
+export STYLES=/absolute/path/to/jesvi-x1s-recovery-smooth.patch
+git apply --check --ignore-space-change "$STYLES"
+git apply --ignore-space-change "$STYLES"
+fc-match 'Liberation Sans:style=Regular'
+fc-match 'Liberation Sans:style=Bold'
+REGULAR=$(fc-match -f '%{file}' 'Liberation Sans:style=Regular')
+BOLD=$(fc-match -f '%{file}' 'Liberation Sans:style=Bold')
+python3 tools/x1s/mk-recovery-font.py "$REGULAR" "$BOLD" xnuloader/x1s_recovery_font_gen.h
+```
+
+The patch changes lettering only; the touch geometry and three verified dispatch paths are unchanged. The full HTML remains a prototype: its extra boot modes and utility screens are not wired into this firmware test. The new renderer was run on a host framebuffer, and the ARM64 EFI compiled and passed all six synthetic overlay tests. Test 363 on-device remains unverified.
+
 ## On-phone checks
 
 1. **Physical TWRP baseline and menu:** Verify your usual physical button/cable route first. After the BOOT-only test write and hash readback, power on normally. Expect the HTML-style recovery screen with all three rows and no countdown. Verify volume focus moves to all rows. If black, restore the known-good BOOT using physical TWRP.
