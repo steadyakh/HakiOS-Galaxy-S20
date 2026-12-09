@@ -4,4 +4,4 @@
 #
 # HakiOS x1s: graphical menu, read-only U-Boot console view and storage support.
 
-obj-y := exynos-mobile.o x1s-menu.o x1s-boot-log.o x1s-ufs.o
+obj-y := exynos-mobile.o x1s-menu.o x1s-boot-log.o x1s-diag.o x1s-ufs.o
